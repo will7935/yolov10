@@ -395,6 +395,8 @@ class SlotGroupTracker:
         # itself. This list is permuted together with geometry when S1-S4 are
         # assigned, so display and event records can map BT IDs to formal slots.
         self.byte_track_ids = [None] * 4
+        self._completed_load_track_ids = None
+        self._load_bindings_frozen_at = None
         self.track_store = None  # Shared video-wide state; assigned by RoiGroupSequence.
         self.geometry_rejected = []
         self.group_id, self.phase, self.clockwise = group_id, phase, tuple(clockwise)
@@ -1208,6 +1210,18 @@ class SlotGroupTracker:
         self._reset_three_point_stability()
         self._entry_revision += 1
 
+    def freeze_completed_load_bindings(self):
+        """Freeze identity after four published load records, not four full boxes."""
+        if (self._completed_load_track_ids is None and self.phase == 'load'
+                and self.points is not None and self.s4_inferred_load is None):
+            completed = {e['slot_id'] for e in self.events
+                         if e.get('action') == 'load' and e.get('expected_action', True)
+                         and e.get('to') == 'filled'}
+            if completed == {1, 2, 3, 4}:
+                self._completed_load_track_ids = tuple(self.byte_track_ids)
+                self._load_bindings_frozen_at = self.last_time
+        return self._completed_load_track_ids is not None
+
     def _associate_with_track_ids(self, candidates, distances, track_ids, gate):
         """Use ByteTrack IDs as physical-slot identity, then gated geometry.
 
@@ -1247,6 +1261,10 @@ class SlotGroupTracker:
 
         remaining_rows = [row for row in range(row_count) if row not in used_rows]
         remaining_cols = [col for col in range(col_count) if col not in used_cols | blocked_cols]
+        if self.freeze_completed_load_bindings():
+            # ID-less local observations may still verify state, but a new ID
+            # cannot replace a member of the completed carrier.
+            remaining_cols = [col for col in remaining_cols if candidates[col].get('track_id') is None]
         if not remaining_rows or not remaining_cols:
             return matches
         sub = distances[np.ix_(remaining_rows, remaining_cols)]
@@ -2520,70 +2538,9 @@ class SlotGroupTracker:
         distances = np.linalg.norm(self.reference_points[:, None] - points[None, :], axis=2)
         return self._associate_with_track_ids(candidates, distances, self.byte_track_ids, gate)
 
-    def _associate_transition_load(self, candidates, matches, hands, gate, now):
-        """Reacquire new IDs using this frame's measured geometry after three-point numbering."""
-        known = {i: col for i, col in matches.items()
-                 if self.byte_track_ids[i] is not None
-                 and self.byte_track_ids[i] == candidates[col].get("track_id")}
-        if len(known) < 2 or len(known) == 4 or any(
-                candidates[col]["conflict"] or self._occluded(candidates[col], hands) for col in known.values()):
-            return known
-        missing = sorted(set(range(4))-known.keys())
-        missing_slot_ids = {i+1 for i in missing}
-        identity = (self.phase, self.group_id)
-        eligible = []
-        for col, obj in enumerate(candidates):
-            track_id = obj.get("track_id")
-            record = self.track_store.tracks.get(track_id)
-            if (record is not None and track_id not in self.byte_track_ids
-                    and record["owner"] in (None, identity)
-                    and (record["slot_id"] is None or record["slot_id"] in missing_slot_ids)
-                    and obj.get("detection_source") != "local_crop" and not obj["conflict"]
-                    and not self._occluded(obj, hands)
-                    and record["reliable_since"] is not None
-                    and record["reliable_count"] >= self.initialization_frames
-                    and now-record["reliable_since"]+1e-9 >= self.initialization_seconds):
-                eligible.append(col)
-        if len(eligible) > 10:
-            return known
-        reference = self.reference_points.copy()
-        winding = self._slot_ring(self.canonical_points)
-        for i, col in known.items():
-            reference[i] = candidates[col]["center"]
-        layouts = []
-        for columns in itertools.permutations(eligible, len(missing)):
-            proposed = dict(zip(missing, columns))
-            for i, col in proposed.items():
-                reference[i] = candidates[col]["center"]
-            if (slot_layout_error(reference) is not None and self._slot_ring(reference) == winding
-                    and all(self.track_store.tracks[candidates[col]["track_id"]]["slot_id"] in (None, i+1)
-                            for i, col in proposed.items())):
-                layouts.append(proposed)
-                if len(layouts) > 1:
-                    return known
-        if layouts:
-            return known | layouts[0]
-        # With S4 still hidden, two anchors can justify replacement of the reviewed
-        # slot only while their relative positions still agree with the numbered pose.
-        index = self.transition_load_slot_index
-        if len(known) == 2 and index in missing and len(eligible) == 1:
-            support = list(known)
-            delta = reference[support]-self.canonical_points[support]
-            if np.linalg.norm(delta[0]-delta[1]) <= gate*.2:
-                projected = self.canonical_points + delta.mean(axis=0)
-                col = eligible[0]
-                point = candidates[col]["center"]
-                record = self.track_store.tracks[candidates[col]["track_id"]]
-                if (record["slot_id"] in (None, index+1)
-                        and np.linalg.norm(point-projected[index]) <= min(gate*.5, self._spacing()*.25)):
-                    projected[index] = point
-                    projected[support] = reference[support]
-                    if slot_layout_error(projected) is not None and self._slot_ring(projected) == winding:
-                        known[index] = col
-        return known
-
     @staticmethod
     def _slot_ring(points):
+        """Return image-clockwise point indices for prediction slot numbering."""
         offsets = points-points.mean(axis=0)
         ring = np.argsort(np.arctan2(offsets[:, 1], offsets[:, 0]))
         return tuple(np.roll(ring, -int(np.flatnonzero(ring == 0)[0])))
@@ -2685,6 +2642,8 @@ class SlotGroupTracker:
     def clear_byte_track_ids(self):
         """Drop IDs when the ROI sequence starts a different process group."""
         self.byte_track_ids = [None] * 4
+        self._completed_load_track_ids = None
+        self._load_bindings_frozen_at = None
         self._entry_track_ids = [None] * len(self._entry_points or [])
         self._clear_entry_s4_lock("byte_track_ids_cleared")
         if self._provisional is not None:
@@ -3310,8 +3269,6 @@ class SlotGroupTracker:
             self.identity_lost = True
         gate = self._point_tracking_gate or self._spacing()*self.match_distance_ratio
         matches = {} if self.identity_lost else self._associate(candidates, gate)
-        if not self.identity_lost and self.transition_load_track_id is not None:
-            matches = self._associate_transition_load(candidates, matches, hands, gate, now)
         if observations_enabled and not self.identity_lost and 3 not in matches and len(fallback_objects) == 1:
             matches[3] = len(candidates)
             candidates.extend(self._candidates(fallback_objects))
@@ -3458,7 +3415,7 @@ class SlotGroupTracker:
         if observations_enabled:
             recovered_col = self._recover_slot_position(
                 recover_index, candidates, matches, s4_position_candidates, hands, now, gate, roi_contour,
-                allow_binding=not moving)
+                allow_binding=not moving and not self.freeze_completed_load_bindings())
             if recovered_col is not None:
                 matches[recover_index] = recovered_col
                 self._remember_track_ids({recover_index: recovered_col}, candidates, self.byte_track_ids)
@@ -4166,6 +4123,7 @@ class SlotGroupTracker:
         return slot_event_order_result(self.events, self.clockwise)
 
     def snapshot(self):
+        frozen = self.freeze_completed_load_bindings()
         target = "filled" if self.phase == "load" else "empty"
         slots = []
         sizes = [slot.box_size_wh for slot in self.slots if slot.box_size_wh is not None]
@@ -4256,6 +4214,9 @@ class SlotGroupTracker:
                 "empty_evidence_since": s.empty_evidence_since,
                 "empty_evidence_last_seen": s.empty_evidence_last_seen})
         return {"group_id": self.group_id, "group_assignment": "configured",
+                "load_bindings_frozen": frozen,
+                "frozen_load_track_ids": (list(self._completed_load_track_ids) if frozen else None),
+                "load_bindings_frozen_at": self._load_bindings_frozen_at,
                 "slot_numbering_status": "provisional" if self.points is None else "final",
                 "phase": self.phase, "identity_status": "waiting_initialization" if self.points is None else ("lost" if self.identity_lost else "tracking"),
                 "group_transform": None if self.group_transform is None else self.group_transform.tolist(),

@@ -42,6 +42,7 @@ class RegressionDispatchTests(TestCase):
 
             with patch.object(prediction, "REGRESSION_TEST_VIDEOS",
                               (("测试", source, roi),)), \
+                 patch.object(prediction, "REGRESSION_EXPECTED_PHASES", {source.name: ("unload",)}), \
                  patch.object(prediction, "S4_HAND_REGION_ENABLED", False), \
                  patch.object(prediction, "REGRESSION_OUTPUT_ROOT", root / "outputs"), \
                  patch.object(prediction, "prepare_context", prepare), \
@@ -50,6 +51,7 @@ class RegressionDispatchTests(TestCase):
                     primary, {"status": "end_of_stream"})
 
             self.assertEqual(results[0]["status"], "end_of_stream")
+            self.assertEqual(results[0]["expected_phases"], ["unload"])
             self.assertEqual(seen[0][0], "prepare")
             self.assertEqual(seen[0][1:3], (source, roi))
             self.assertEqual(seen[0][3:], (False, False, False))
@@ -210,6 +212,34 @@ class SequenceComparisonTests(TestCase):
 
     def test_missing_phase_is_not_a_pass(self):
         self.assertEqual(prediction.compare_load_unload_sequences({})["status"], "incomplete")
+
+    def test_unload_only_sample_does_not_require_loading(self):
+        reports = self.reports()
+        del reports['load']
+        self.assertEqual(prediction.compare_load_unload_sequences(reports, ('unload',))['status'], 'pass')
+        self.assertEqual(prediction.compare_load_unload_sequences(reports)['status'], 'incomplete')
+
+    def test_single_phase_still_requires_complete_nonduplicate_operations(self):
+        for phase in ('unload', 'load'):
+            reports = self.reports()
+            reports[phase]['groups'][0]['completed'] = False
+            self.assertEqual(prediction.compare_load_unload_sequences(reports, (phase,))['status'], 'fail')
+            reports[phase]['groups'][0].update(completed=True, sequence=[1, 2, 3, 3])
+            self.assertEqual(prediction.compare_load_unload_sequences(reports, (phase,))['status'], 'fail')
+
+    def test_empty_or_invalid_phase_configuration_cannot_skip_acceptance(self):
+        for expected in ((), ('invalid',), ('unload', 'unload')):
+            with self.assertRaises(ValueError):
+                prediction.compare_load_unload_sequences(self.reports(), expected)
+
+    def test_unload_only_terminal_message_does_not_report_missing_loading(self):
+        records = [{'name': '仅下料样本', 'status': 'hatch_closed', 'expected_phases': ['unload'],
+                    'group_process_reports': {'unload': self.reports()['unload']}}]
+        lines = []
+        prediction._log_regression_sequence_results(records, lines.append)
+        self.assertEqual(records[0]['sequence_check']['status'], 'pass')
+        self.assertIn('仅下料样本：通过：下料流程完整', '\n'.join(lines))
+        self.assertNotIn('上料未识别', '\n'.join(lines))
 
     def test_terminal_summary_includes_mismatch_details_and_partial_run_status(self):
         records = [{"name": "视频7", "status": "hatch_closed",

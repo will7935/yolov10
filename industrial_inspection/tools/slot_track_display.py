@@ -1,7 +1,45 @@
 """ByteTrack-ID-based display and per-detection state records for slot tracks."""
 from __future__ import annotations
 
+import cv2
+
 from industrial_inspection.tools.slot_group_tracker import SLOT_STATES
+
+
+def quarantined_display_ids(snapshot):
+    """Read display isolation from existing business decisions, without changing evidence."""
+    ids = set(snapshot.get('transition_quarantine_track_ids', ()))
+    ids.update(snapshot.get('outside_mapping_quarantine_track_ids', ()))
+    ids.update(track['byte_track_id'] for track in snapshot.get('track_states', [])
+               if track.get('byte_track_id') is not None and track.get('mapping_reason') in (
+                   'transition_roi_quarantine', 'outside_mapping_quarantine'))
+    return ids
+
+
+def draw_independent_track_states(frame, snapshot, roi_contour, *, radius):
+    """Show current confirmed visual states without assigning group/slot numbers."""
+    mapped = {slot.get('byte_track_id') for slot in snapshot.get('slots', [])}
+    quarantined = quarantined_display_ids(snapshot)
+    owners = {(None, None), (snapshot.get('phase'), snapshot.get('group_id'))}
+    if snapshot.get('pending_group_id') is not None:
+        owners.add((snapshot.get('pending_phase') or snapshot.get('phase'), snapshot['pending_group_id']))
+    colors = {'empty': (0, 165, 255), 'filled': (40, 220, 80)}
+    height, width = frame.shape[:2]
+    for track in snapshot.get('track_states', []):
+        center = track.get('center_xy')
+        if (track.get('byte_track_id') is None or track['byte_track_id'] in mapped
+                or track['byte_track_id'] in quarantined
+                or track.get('state') not in colors or center is None
+                or (track.get('phase'), track.get('group_id')) not in owners):
+            continue
+        x, y = map(float, center)
+        if not (0 <= x < width and 0 <= y < height) or cv2.pointPolygonTest(
+                roi_contour, (x, y), False) < 0:
+            continue
+        point = (round(x), round(y))
+        cv2.circle(frame, point, radius+1, (0, 0, 0), -1, cv2.LINE_AA)
+        cv2.circle(frame, point, radius, colors[track['state']], -1, cv2.LINE_AA)
+    return frame
 
 
 def slot_track_record(item, snapshot):

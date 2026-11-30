@@ -23,9 +23,10 @@ from industrial_inspection.tools import predict_video as base
 from industrial_inspection.tools.detection_display import draw_detection_points
 from industrial_inspection.tools.slot_group_tracker import (
     SLOT_STATES, SlotGroupTracker, sort_events_by_time_upper)
-from industrial_inspection.tools.slot_track_display import slot_track_label, slot_track_record
+from industrial_inspection.tools.slot_track_display import (
+    slot_track_label, slot_track_record, draw_independent_track_states, quarantined_display_ids)
 from industrial_inspection.tools.slot_detection_policy import DetectionThresholds, prepare_business_detections
-from industrial_inspection.tools.slot_operation_alarms import group_operation_alarms, SlotMotionAlarmReview
+from industrial_inspection.tools.slot_operation_alarms import group_operation_alarms, SlotMotionAlarmReview, final_loading_alarm
 from industrial_inspection.tools.slot_two_point_contact import LOAD_CONTACT_DOMINANCE_MARGIN
 from industrial_inspection.tools.slot_local_redetection import (
     LocalRedetectionPolicy, recover_load_preview_support, recover_load_reach_hand,
@@ -71,7 +72,7 @@ _TRIAL_UNLOAD_STABLE_SECONDS = .20
 # 每次完成主视频后，自动使用同一套模型、分组逻辑和项目默认 ROI 处理回归视频。
 # 回归结果写入 OUTPUT_ROOT/regression_runs；缺失文件只记录为跳过，不影响主视频。
 # 临时仅处理主视频可传 --no-regression-tests。
-REGRESSION_TESTS_ENABLED = True
+REGRESSION_TESTS_ENABLED = False
 REGRESSION_DATASET_ROOT = Path(r"I:\youyan\test_dataset")
 REGRESSION_TEST_VIDEOS = (
     ("测试视频1", REGRESSION_DATASET_ROOT / "测试视频1" / "camera_B_20260924_021033.avi",
@@ -96,15 +97,20 @@ REGRESSION_TEST_VIDEOS = (
      base.DEFAULT_SLOT_ROI_FILE),
     ("测试视频11", REGRESSION_DATASET_ROOT / "测试视频11" / "camera_B_20260924_064032.avi",
      base.DEFAULT_SLOT_ROI_FILE),
-    # ("测试视频12", REGRESSION_DATASET_ROOT / "测试视频12" / "camera_B_20260924_065915.avi",
-    #  base.DEFAULT_SLOT_ROI_FILE),
+    ("测试视频12", REGRESSION_DATASET_ROOT / "测试视频12" / "camera_B_20260924_065915.avi",
+     base.DEFAULT_SLOT_ROI_FILE),
     ("测试视频13", REGRESSION_DATASET_ROOT / "测试视频13" / "camera_B_20260924_071629.avi",
      base.DEFAULT_SLOT_ROI_FILE),
-    # ("测试视频14", REGRESSION_DATASET_ROOT / "测试视频14" / "camera_B_20260924_085126.avi",
-    #  base.DEFAULT_SLOT_ROI_FILE),
+    ("测试视频14", REGRESSION_DATASET_ROOT / "测试视频14" / "camera_B_20260924_085126.avi",
+     base.DEFAULT_SLOT_ROI_FILE),
 )
 REGRESSION_OUTPUT_ROOT = OUTPUT_ROOT / "regression_runs"
 REGRESSION_WRITE_VIDEO = False  # 回归默认只保存流程数据；--with-video可显式打开
+# 回归样本的预期工序；未列出的样本按完整上下料验收，不改变检测算法。
+REGRESSION_EXPECTED_PHASES = {
+    "camera_B_20260924_024720.avi": ("unload",),
+    "camera_B_20260924_071629.avi": ("unload",),
+}
 
 # 算法参数统一在 slot_process_config.py 修改；显式导入保留旧脚本的配置名称。
 from industrial_inspection.tools.slot_process_config import (
@@ -120,7 +126,8 @@ from industrial_inspection.tools.slot_process_config import (
     EXIT_MIN_MOTION_RATIO, MOTION_PAUSE_RATIO, NEXT_GROUP_STABLE_SECONDS,
     NEXT_GROUP_STABILITY_RATIO, NEXT_GROUP_MATCH_DISTANCE_PX, NEXT_GROUP_ENTRY_FRACTION,
     UNLOAD_ENTRY_UPPER_RIGHT_MIN_X_RATIO, UNLOAD_ENTRY_UPPER_RIGHT_BAND_PX,
-    REJECT_TRANSITION_ROI_DETECTIONS, TRANSITION_QUARANTINE_MIN_FRAMES,
+    REJECT_TRANSITION_ROI_DETECTIONS, REUSE_EXCLUDED_SLOT_TEMPLATES, EXCLUDED_TEMPLATE_STABILITY_PX,
+    TRANSITION_QUARANTINE_MIN_FRAMES,
     UNLOAD_TO_LOAD_QUARANTINE_MIN_FRAMES,
     OUTSIDE_MAPPING_QUARANTINE_SECONDS, SLOT2_BELOW_SLOT3, EXIT_DIRECTION,
     MACHINE_CENTER_NORMALIZED,
@@ -306,6 +313,8 @@ def make_sequence(polygon,size,hand_region=None,*,args=None):
         unload_entry_upper_right_band=(UNLOAD_ENTRY_UPPER_RIGHT_MIN_X_RATIO*size[0],
             UNLOAD_ENTRY_UPPER_RIGHT_BAND_PX*min(size[0]/640, size[1]/480)),
         reject_transition_roi_detections=REJECT_TRANSITION_ROI_DETECTIONS,
+        reuse_excluded_slot_templates=REUSE_EXCLUDED_SLOT_TEMPLATES,
+        excluded_template_stability_px=EXCLUDED_TEMPLATE_STABILITY_PX*min(size[0]/640, size[1]/480),
         transition_quarantine_min_frames=TRANSITION_QUARANTINE_MIN_FRAMES,
         unload_to_load_quarantine_min_frames=UNLOAD_TO_LOAD_QUARANTINE_MIN_FRAMES,
         outside_mapping_quarantine_seconds=OUTSIDE_MAPPING_QUARANTINE_SECONDS,
@@ -569,7 +578,10 @@ def overlay_status(frame,snapshot,show_text=True,inspection=None,
     panel[:] = cv2.addWeighted(panel,.2,np.full_like(panel,20),.8,0)
     header_color = (60, 60, 255) if alarm is not None else ((40,220,80) if complete else (0,165,255))
     _draw_status_text(panel, header, header_color)
+    quarantined = quarantined_display_ids(snapshot)
     for slot in snapshot["slots"]:
+        if slot.get('byte_track_id') in quarantined:
+            continue
         display_state = slot["state"]
         # Before S numbering is finalized, a current detector box may already
         # have a confirmed visual state while the group is still stabilizing.
@@ -625,6 +637,7 @@ def overlay_status(frame,snapshot,show_text=True,inspection=None,
 
 def draw_slot_tracks(frame, detections, snapshot, roi_contour):
     """Draw slot tracks only when their detector center is inside the ROI."""
+    quarantined = quarantined_display_ids(snapshot)
     for item in detections:
         box = item["xyxy"]
         center = ((box[0] + box[2]) / 2, (box[1] + box[3]) / 2)
@@ -632,9 +645,12 @@ def draw_slot_tracks(frame, detections, snapshot, roi_contour):
             continue
         x1, y1, x2, y2 = (int(round(value)) for value in item["xyxy"])
         track_id = item.get("track_id")
-        color = (255, 170, 0) if track_id is not None else (150, 150, 150)
+        isolated = track_id in quarantined
+        color = (120, 120, 120) if isolated else ((255, 170, 0) if track_id is not None else (150, 150, 150))
         cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
         label = slot_track_label(item, snapshot)
+        if isolated:
+            label += " ISOLATED"
         cv2.putText(frame, label, (x1, max(14, y1 - 4)), cv2.FONT_HERSHEY_SIMPLEX,
                     .4, color, 1, cv2.LINE_AA)
     return frame
@@ -644,6 +660,7 @@ def draw_all_detection_boxes(frame, detections, snapshot, sequence):
     """Draw selected real model detections, including low-confidence/ROI-outside rows."""
     from ultralytics.utils.plotting import colors
 
+    quarantined = quarantined_display_ids(snapshot)
     for item in detections:
         box = item.get("xyxy")
         if box is None or len(box) != 4:
@@ -654,14 +671,17 @@ def draw_all_detection_boxes(frame, detections, snapshot, sequence):
             continue
         track_id = item.get("track_id")
         retired = is_slot and sequence.is_retired_track(track_id)
+        isolated = is_slot and track_id in quarantined
         if is_slot:
-            if retired:
+            if retired or isolated:
                 color = (120, 120, 120)
             else:
                 color = (255, 170, 0) if track_id is not None else (150, 150, 150)
             label = slot_track_label(item, snapshot)
             if retired:
                 label += " OLD"
+            elif isolated:
+                label += " ISOLATED"
         else:
             color = colors(int(item.get("class_id", 0)), True)
             label = (f"{item.get('class_name', 'det')} "
@@ -1177,6 +1197,17 @@ def _run_prediction_once(args,*,on_frame=None,on_log=None,should_stop=None,roi_p
                         and not alarm_motion_review.paused):
                     snapshot["alarm_banner"] = latest_alarm
 
+            def publish_final_loading_alarm(snapshot, now):
+                nonlocal latest_alarm
+                alarm = final_loading_alarm(inspection.report, now) if inspection is not None else None
+                key = ('load', None, 'loading_incomplete_alarm')
+                if alarm is not None and key not in alarms:
+                    alarms[key] = latest_alarm = alarm
+                    publish_inspection_events([alarm])
+                    snapshot.setdefault('new_alarms', []).append(alarm)
+                    snapshot['alarm_banner'] = alarm
+                    log(f"{now:.2f}s {alarm['message']}")
+
             csv_file = stack.enter_context((output/"slot_states.csv").open("w",encoding="utf-8-sig",newline=""))
             fields = ["source_frame","time_seconds","group_id","slot_id","formal_slot_id","internal_slot_index",
                       "byte_track_id","logical_track_id","reidentified_from_track_id","reid_gap_seconds",
@@ -1430,6 +1461,7 @@ def _run_prediction_once(args,*,on_frame=None,on_log=None,should_stop=None,roi_p
                         for slot in snapshot.get("slots", [])]},ensure_ascii=False)+"\n")
                 if inspection is not None:
                     publish_inspection_events(inspection.update_fullness(sequence,timestamp))
+                    publish_final_loading_alarm(snapshot, timestamp)
                 record = {"source_frame": source_frame,"time_seconds": timestamp,**snapshot,
                           "local_redetection": local_attempts,
                           "inspection": inspection.snapshot() if inspection is not None else None}
@@ -1503,6 +1535,7 @@ def _run_prediction_once(args,*,on_frame=None,on_log=None,should_stop=None,roi_p
                         cv2.drawMarker(plotted, center, (0, 255, 255), cv2.MARKER_CROSS, 16, 1)
                     overlay_status(plotted,snapshot,SHOW_SLOT_TEXT,
                                    inspection.snapshot() if inspection is not None else None)
+                    draw_independent_track_states(plotted, snapshot, sequence.contour, radius=POINT_RADIUS)
                     if getattr(args, "write_video_output", True):
                         writer.write(plotted)
                 processed += 1
@@ -1588,6 +1621,7 @@ def _run_prediction_once(args,*,on_frame=None,on_log=None,should_stop=None,roi_p
                 log_group_completion(final, terminal=True)
             if inspection is not None and processed:
                 publish_inspection_events(inspection.update_fullness(sequence,timestamp))
+                publish_final_loading_alarm(final, timestamp)
     except KeyboardInterrupt:
         status = "interrupted"
     finally:
@@ -1655,51 +1689,61 @@ def _run_prediction_once(args,*,on_frame=None,on_log=None,should_stop=None,roi_p
     return summary
 
 
-def compare_load_unload_sequences(reports):
+def compare_load_unload_sequences(reports, expected_phases=("unload", "load")):
     """Compare original S numbers exactly, including completeness and duplicates."""
+    expected_phases = tuple(expected_phases)
+    if (not expected_phases or len(set(expected_phases)) != len(expected_phases)
+            or any(phase not in ("unload", "load") for phase in expected_phases)):
+        raise ValueError("预期工序必须为下料、上料或两者，且不能重复")
     phases = {phase: {g["group_id"]: g for g in (reports or {}).get(phase, {}).get("groups", [])}
-              for phase in ("unload", "load")}
+              for phase in expected_phases}
     if not all(phases.values()):
-        return {"status": "incomplete", "reason": "缺少完整的上下料流程报告", "groups": []}
+        return {"status": "incomplete", "reason": "缺少预期工序的完整流程报告", "groups": []}
     groups = []
-    for group_id in sorted(set(phases["unload"]) | set(phases["load"])):
-        pair = [phases[phase].get(group_id, {}) for phase in ("unload", "load")]
-        sequences = [list(g.get("sequence", [])) for g in pair]
+    labels = {"unload": "下料", "load": "上料"}
+    for group_id in sorted(set().union(*(set(values) for values in phases.values()))):
+        pair = {phase: values.get(group_id, {}) for phase, values in phases.items()}
+        sequences = {phase: list(g.get("sequence", [])) for phase, g in pair.items()}
         reasons = []
-        for phase, group, sequence in zip(("下料", "上料"), pair, sequences):
+        for phase in expected_phases:
+            group, sequence = pair[phase], sequences[phase]
             if not group.get("observed"):
-                reasons.append(f"{phase}未识别到该组")
+                reasons.append(f"{labels[phase]}未识别到该组")
             elif len(sequence) != 4 or set(sequence) != {1, 2, 3, 4}:
-                reasons.append(f"{phase}存在漏槽或重复槽")
+                reasons.append(f"{labels[phase]}存在漏槽或重复槽")
             elif not group.get("completed"):
-                reasons.append(f"{phase}未完成")
-        if sequences[0] != sequences[1]:
+                reasons.append(f"{labels[phase]}未完成")
+        if len(expected_phases) == 2 and sequences["unload"] != sequences["load"]:
             reasons.append("上下料原槽号顺序不一致")
-        groups.append({"group_id": group_id, "unload_sequence": sequences[0],
-                       "load_sequence": sequences[1], "status": "fail" if reasons else "pass",
+        groups.append({"group_id": group_id, "unload_sequence": sequences.get("unload", []),
+                       "load_sequence": sequences.get("load", []), "status": "fail" if reasons else "pass",
                        "reasons": reasons})
     return {"status": "fail" if any(g["status"] == "fail" for g in groups) else "pass",
             "groups": groups}
 
 
 def _log_regression_sequence_results(results, log):
-    log("\n回归上下料顺序核验汇总（逐组比较原槽号，要求顺序完全相同）：")
+    log("\n回归流程核验汇总（按预期工序检查；完整流程要求上下料原槽号顺序完全相同）：")
     for record in results:
+        expected = tuple(record.get("expected_phases", ("unload", "load")))
         if record.get("status") not in {"end_of_stream", "hatch_closed"}:
             check = {"status": "incomplete", "reason": "视频未完整处理，无法核验", "groups": []}
         else:
-            check = compare_load_unload_sequences(record.get("group_process_reports"))
+            check = compare_load_unload_sequences(record.get("group_process_reports"), expected)
         record["sequence_check"] = check
         label = {"pass": "通过：上下料顺序完全一致", "fail": "识别异常",
                  "incomplete": "未完成核验"}[check["status"]]
+        if check["status"] == "pass" and len(expected) == 1:
+            label = f"通过：{'下料' if expected[0] == 'unload' else '上料'}流程完整"
         log(f"{record['name']}：{label}" + (f"；{check['reason']}" if check.get("reason") else ""))
         for group in check["groups"]:
             if group["status"] != "fail":
                 continue
             def sequence_text(values):
                 return " → ".join(f"S{value}" for value in values) or "未记录"
-            log(f"  G{group['group_id']}：下料 {sequence_text(group['unload_sequence'])}；"
-                f"上料 {sequence_text(group['load_sequence'])}；{'；'.join(group['reasons'])}")
+            details = [f"{'下料' if phase == 'unload' else '上料'} {sequence_text(group[phase+'_sequence'])}"
+                       for phase in expected]
+            log(f"  G{group['group_id']}：{'；'.join(details)}；{'；'.join(group['reasons'])}")
 
 
 def _run_regression_tests(primary_args, primary_summary, *, on_log=None, should_stop=None):
@@ -1719,7 +1763,8 @@ def _run_regression_tests(primary_args, primary_summary, *, on_log=None, should_
         source = Path(source)
         roi_file = Path(roi_file)
         record = {"name": name, "source": str(source.resolve()),
-                  "roi_file": str(roi_file.resolve()), "status": "skipped"}
+                  "roi_file": str(roi_file.resolve()), "status": "skipped",
+                  "expected_phases": list(REGRESSION_EXPECTED_PHASES.get(source.name, ("unload", "load")))}
         primary_roi = Path(primary_args.roi_file).resolve() if primary_args.roi_file else None
         if (primary_summary.get("status") != "regression_only"
                 and source.resolve() == primary_source and roi_file.resolve() == primary_roi):

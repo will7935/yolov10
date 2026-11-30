@@ -244,7 +244,9 @@ class HatchPipelineTests(unittest.TestCase):
             root = Path(directory)
             summary, logs, ui = self.run_video(frames, root, PROCESS_PHASE='load',
                                                AUTO_LOAD_AFTER_UNLOAD=False)
-            order, incomplete = summary['operation_alarms']
+            order, incomplete, total = summary['operation_alarms']
+            self.assertEqual(total['type'], 'loading_incomplete_alarm')
+            self.assertEqual(total['confirmed_count'], 3)
             self.assertEqual((order['type'], order['reason']), ('slot_order_alarm', 'not_clockwise'))
             self.assertEqual(order['slot_sequence'], [2, 4, 3])
             self.assertEqual(order['continuous_sequence'], [1, 4, 3])
@@ -273,7 +275,7 @@ class HatchPipelineTests(unittest.TestCase):
             self.assertEqual(incomplete['slots'], [{'slot_id': 1, 'continuous_slot_id': 2,
                                                      'last_confirmed_state': 'empty'}])
             self.assertEqual(incomplete['at'], summary['inspection']['closed_at'])
-            self.assertEqual([a for info in ui for a in info['new_alarms']], [order, incomplete])
+            self.assertEqual([a for info in ui for a in info['new_alarms']], [order, incomplete, total])
             self.assertIn(order['message'], next(log for log in logs if '顺序异常' in log))
             saved = [json.loads(line) for line in (root/'results'/'inspection_events.jsonl')
                      .read_text(encoding='utf-8').splitlines()]
@@ -307,17 +309,37 @@ class HatchPipelineTests(unittest.TestCase):
             root = Path(directory)
             summary, logs, ui = self.run_video(frames, root, PROCESS_PHASE='load',
                                                AUTO_LOAD_AFTER_UNLOAD=False)
-            alarm, = summary['operation_alarms']
+            alarm, total = summary['operation_alarms']
+            self.assertEqual(total['type'], 'loading_incomplete_alarm')
+            self.assertEqual(total['confirmed_count'], 4)
             self.assertEqual(alarm['type'], 'slot_operation_record_alarm')
             self.assertEqual(alarm['missing_slot_ids'], [1, 2, 3, 4])
             self.assertEqual(alarm['at'], summary['inspection']['closed_at'])
-            self.assertEqual([a for info in ui for a in info['new_alarms']], [alarm])
+            self.assertEqual([a for info in ui for a in info['new_alarms']], [alarm, total])
             self.assertIn(alarm['message'], logs[-2])
             report = (root/'results'/'group_process_report.txt').read_text(encoding='utf-8')
             self.assertIn(alarm['message'], report)
             saved = [json.loads(line) for line in (root/'results'/'inspection_events.jsonl')
                      .read_text(encoding='utf-8').splitlines()]
             self.assertIn(alarm, saved)
+
+    def test_closed_door_alarms_when_fifth_group_has_no_slot_centers(self):
+        frames = [objects+[handle('open')] for _ in range(4) for objects in group_frames('load')]
+        frames += [[handle('open')]]*16
+        frames += [[handle('closed')]]*3
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            summary, logs, ui = self.run_video(frames, root, PROCESS_PHASE='load',
+                                               AUTO_LOAD_AFTER_UNLOAD=False)
+            alarm, = [a for a in summary['operation_alarms'] if a['type']=='loading_incomplete_alarm']
+            self.assertEqual(alarm['confirmed_count'], 16)
+            self.assertEqual([g['group_id'] for g in alarm['groups']], [5])
+            self.assertTrue(all(s['center_xy'] is None for s in summary['final_group_snapshot']['slots']))
+            self.assertEqual(alarm['at'], summary['inspection']['closed_at'])
+            self.assertEqual(sum(alarm in info['new_alarms'] for info in ui), 1)
+            self.assertIn(alarm['headline'], ui[-1]['status'])
+            self.assertIn(alarm['message'], (root/'results'/'group_process_report.txt').read_text(encoding='utf8'))
+            self.assertIn(alarm['message'], logs[-2])
 
     def test_full_unload_load_cycle_starts_at_open_and_finishes_at_close_with_twenty_slots(self):
         frames = [boxes(filled=range(4))+[handle('closed')]]*5

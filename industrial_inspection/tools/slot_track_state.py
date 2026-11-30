@@ -364,7 +364,8 @@ class SlotTrackStateStore:
             segment_index=len(archived))
         self.reidentification_events.append({
             'track_id': track_id, 'segment_index': len(archived),
-            'previous_group_id': old_owner[1], 'previous_phase': old_owner[0],
+            'previous_group_id': None if old_owner is None else old_owner[1],
+            'previous_phase': None if old_owner is None else old_owner[0],
             'previous_slot_id': old_record['slot_id'], 'slot_id': int(target_slot),
             'gap_seconds': round(float(first_seen-old_record['last_seen']), 6),
             'first_seen': float(first_seen),

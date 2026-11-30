@@ -242,7 +242,9 @@ class TransitionQuarantineTests(unittest.TestCase):
                         self.assertEqual(sequence.revised_transition_loads, 1)
                 else:
                     self.assertEqual(sequence.all_events, [])
-                    self.assertEqual(sequence.tracker.byte_track_ids[0], 283)
+                    # Ordinary geometry can reconnect the box; ambiguity or
+                    # movement still prevents inheriting the historical event.
+                    self.assertEqual(sequence.tracker.byte_track_ids[0], 312)
                 # A measured slot can exit while the history or S4 is still unconfirmed.
                 last_incoming = observations[1:]
                 exit_position = [328 if replacement == 'rotating' else 330, 74]
@@ -251,6 +253,35 @@ class TransitionQuarantineTests(unittest.TestCase):
                 unconfirmed = [event for event in result['new_group_events']
                                if event['type'] == 'transition_load_history_unconfirmed']
                 self.assertEqual(len(unconfirmed), int(replacement in ('competing', 'rotating')))
+
+    def test_other_slot_reconnects_after_transition_recovery_with_s4_hidden(self):
+        for competing in (False, True):
+            with self.subTest(competing=competing):
+                sequence = self.make(phase='load')
+                sequence.tracker.allow_three_point_initialization = True
+                recovered = slot(283, [270, 163])
+                for now in (.3, .35, .4, .45):
+                    sequence.update(group()+[recovered], now)
+                self.close(sequence)
+                incoming = [slot(309, [330, 180]), slot(310, [305, 230])]
+                for frame in range(6, 21):
+                    result = sequence.update(incoming+[recovered], frame/10)
+                self.assertEqual(sequence.tracker.byte_track_ids, [283, 310, 309, None])
+                self.assertFalse(sequence.is_transition_quarantined_track(283))
+
+                replacement = dict(slot(312, [310, 233]), class_name='wafer_slot_filled')
+                objects = [incoming[0], recovered, replacement]
+                if competing:
+                    objects.append(dict(slot(313, [300, 233]), class_name='wafer_slot_filled'))
+                for now in (2.1, 2.2, 2.3, 2.4):
+                    result = sequence.update(objects, now)
+                self.assertEqual(sequence.tracker.byte_track_ids[1], 310 if competing else 312)
+                self.assertIsNone(sequence.tracker.byte_track_ids[3])
+                self.assertTrue(result['slots'][3]['geometry_inferred'])
+                events = [e for e in sequence.all_events if e['slot_id'] == 2]
+                self.assertEqual(len(events), 0 if competing else 1)
+                if not competing:
+                    self.assertEqual((events[0]['action'], events[0]['byte_track_id']), ('load', 312))
 
     def test_long_missing_unassigned_id_is_recorded_without_being_quarantined(self):
         sequence = self.make()

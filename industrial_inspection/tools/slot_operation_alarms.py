@@ -99,6 +99,25 @@ def _slot_label(slot_id, numbering):
     return f"{number}（S{slot_id}）" if number is not None else f"S{slot_id}"
 
 
+def final_loading_alarm(report, now):
+    """A closed door must account for all twenty slots, including unseen groups."""
+    if not report or not report.get('started') or not report.get('finalized') or report.get('all_filled'):
+        return None
+    missing = [dict(group) for group in report['groups'] if not group['all_filled']]
+    count, required = report['confirmed_filled_count'], report['required_slot_count']
+    headline = f"报警 上料未完成（{count}/{required}）"
+    details = []
+    for group in missing:
+        slots = sorted(set(group['empty_slot_ids']) | set(group['unknown_slot_ids']))
+        status = '未识别到该组' if not group['observed'] else (
+            '槽号尚未正式映射' if group['slot_numbering_status'] != 'final' else
+            '、'.join(f'S{i}' for i in slots)+' 未确认满槽')
+        details.append(f"G{group['group_id']}（{group['filled_count']}/4）：{status}")
+    return {'type': 'loading_incomplete_alarm', 'at': float(now), 'phase': 'load', 'group_id': None,
+            'reason': 'hatch_closed', 'confirmed_count': count, 'required_count': required,
+            'groups': missing, 'headline': headline, 'message': headline+'\n'+'\n'.join(details)}
+
+
 def group_operation_alarms(snapshot, events, numbering, now, *, close_reason=None,
                            clockwise=(1, 3, 4, 2), motion_review=None):
     phase, group_id = snapshot["phase"], snapshot["group_id"]
