@@ -1,5 +1,5 @@
 """Match excluded real boxes to an existing template without changing slot rules."""
-from itertools import combinations
+from itertools import combinations, permutations
 
 import cv2
 import numpy as np
@@ -7,6 +7,59 @@ import numpy as np
 from industrial_inspection.tools.slot_group_tracker import box_containment, valid_slot_geometry
 
 MAX_TEMPLATE_CANDIDATES = 6  # At most C(6, 4) = 15 quartets per frame.
+
+
+def match_excluded_triplet(support, excluded, reference, numbering, contour, *, fit_ratio=.1):
+    """Find one candidate AND one role assignment using a proper similarity fit.
+
+    Three points cannot validate a free affine fit: it interpolates any triangle.
+    Translation, uniform scale and proper rotation leave a measurable residual.
+    """
+    if len(support) != 2 or not excluded or reference is None or not valid_slot_geometry(reference):
+        return None, 'insufficient_triplet_evidence'
+    objects = [*support, *excluded]
+    if len(objects) > MAX_TEMPLATE_CANDIDATES:
+        return None, 'excess_template_candidates'
+    ids = [obj.get('track_id') for obj in objects]
+    if None in ids or len(set(ids)) != len(ids):
+        return None, 'ambiguous_track_ids'
+    reference = np.asarray(reference, dtype=float)
+    solutions = []
+    for candidate in excluded:
+        measured = [*support, candidate]
+        if any(box_containment(a['xyxy'], b['xyxy']) >= .9
+               for i, a in enumerate(measured) for b in measured[i+1:]):
+            continue
+        target = np.asarray([obj['center'] for obj in measured], dtype=float)
+        target_mean = target.mean(axis=0)
+        for roles in permutations(range(4), 3):
+            source = reference[list(roles)]
+            source_mean = source.mean(axis=0)
+            centered = source-source_mean
+            u, singular, vt = np.linalg.svd(centered.T @ (target-target_mean))
+            rotation = u @ vt
+            if np.linalg.det(rotation) <= 0:
+                continue
+            scale = singular.sum()/np.sum(centered**2)
+            if not .5 <= scale <= 2.:
+                continue
+            layout = (reference-source_mean) @ (scale*rotation)+target_mean
+            spacing = np.min(np.linalg.norm(layout[:, None]-layout[None, :], axis=2)
+                             [np.triu_indices(4, 1)])
+            error = float(np.max(np.linalg.norm(layout[list(roles)]-target, axis=1)))
+            if error > spacing*fit_ratio:
+                continue
+            missing = next(i for i in range(4) if i not in roles)
+            if cv2.pointPolygonTest(contour, tuple(layout[missing]), False) < 0:
+                continue
+            order = numbering(layout)
+            if order is None or not np.array_equal(order, np.arange(4)):
+                continue
+            solutions.append(dict(candidate=candidate, roles=roles,
+                                  missing_slot_id=missing+1, layout=layout, fit_error_px=error))
+    if len(solutions) != 1:
+        return None, 'ambiguous_triplet_match' if solutions else 'no_triplet_template_match'
+    return solutions[0], 'matched'
 
 
 def inconsistent_bound_ids(tracker, objects, gate, *, reused_ids=None, contour=None):
@@ -45,8 +98,8 @@ def inconsistent_bound_ids(tracker, objects, gate, *, reused_ids=None, contour=N
     return rejected
 
 
-def match_excluded_quartet(ordinary, excluded, numbering, locked_ids):
-    """Search all eligible boxes; ordinary boxes are not mandatory anchors."""
+def match_excluded_quartet(ordinary, excluded, numbering, locked_ids, *, old_ids=()):
+    """Keep admitted boxes and use the fewest closed-owner boxes to fill gaps."""
     candidates = [*ordinary, *excluded]
     if not excluded or len(candidates) < 4:
         return None, 'insufficient_evidence'
@@ -54,7 +107,9 @@ def match_excluded_quartet(ordinary, excluded, numbering, locked_ids):
         return None, 'excess_template_candidates'
     if len({obj['track_id'] for obj in candidates}) != len(candidates):
         return None, 'ambiguous_track_ids'
-    required_ids = set(locked_ids.values())
+    required_ids = set(locked_ids.values()) | {obj['track_id'] for obj in ordinary}
+    old_ids = set(old_ids)
+    best_old_count = None
     solutions = {}
     for objects in combinations(candidates, 4):
         ids = [obj['track_id'] for obj in objects]
@@ -70,7 +125,12 @@ def match_excluded_quartet(ordinary, excluded, numbering, locked_ids):
         ordered = [objects[int(i)] for i in order]
         if any(ordered[index]['track_id'] != tid for index, tid in locked_ids.items()):
             continue
-        solutions[tuple(obj['track_id'] for obj in ordered)] = ordered
-        if len(solutions) > 1:
-            return None, 'ambiguous_template_match'
+        old_count = sum(tid in old_ids for tid in ids)
+        if best_old_count is None or old_count < best_old_count:
+            best_old_count = old_count
+            solutions.clear()
+        if old_count == best_old_count:
+            solutions[tuple(obj['track_id'] for obj in ordered)] = ordered
+    if len(solutions) > 1:
+        return None, 'ambiguous_template_match'
     return (next(iter(solutions.values())), 'matched') if solutions else (None, 'no_template_match')

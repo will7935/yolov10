@@ -72,7 +72,7 @@ _TRIAL_UNLOAD_STABLE_SECONDS = .20
 # 每次完成主视频后，自动使用同一套模型、分组逻辑和项目默认 ROI 处理回归视频。
 # 回归结果写入 OUTPUT_ROOT/regression_runs；缺失文件只记录为跳过，不影响主视频。
 # 临时仅处理主视频可传 --no-regression-tests。
-REGRESSION_TESTS_ENABLED = False
+REGRESSION_TESTS_ENABLED = True
 REGRESSION_DATASET_ROOT = Path(r"I:\youyan\test_dataset")
 REGRESSION_TEST_VIDEOS = (
     ("测试视频1", REGRESSION_DATASET_ROOT / "测试视频1" / "camera_B_20260924_021033.avi",
@@ -103,6 +103,8 @@ REGRESSION_TEST_VIDEOS = (
      base.DEFAULT_SLOT_ROI_FILE),
     ("测试视频14", REGRESSION_DATASET_ROOT / "测试视频14" / "camera_B_20260924_085126.avi",
      base.DEFAULT_SLOT_ROI_FILE),
+    # ("测试视频15", REGRESSION_DATASET_ROOT / "测试视频15" / "camera_B_20260924_090636.avi",
+    #  base.DEFAULT_SLOT_ROI_FILE),
 )
 REGRESSION_OUTPUT_ROOT = OUTPUT_ROOT / "regression_runs"
 REGRESSION_WRITE_VIDEO = False  # 回归默认只保存流程数据；--with-video可显式打开
@@ -127,6 +129,7 @@ from industrial_inspection.tools.slot_process_config import (
     NEXT_GROUP_STABILITY_RATIO, NEXT_GROUP_MATCH_DISTANCE_PX, NEXT_GROUP_ENTRY_FRACTION,
     UNLOAD_ENTRY_UPPER_RIGHT_MIN_X_RATIO, UNLOAD_ENTRY_UPPER_RIGHT_BAND_PX,
     REJECT_TRANSITION_ROI_DETECTIONS, REUSE_EXCLUDED_SLOT_TEMPLATES, EXCLUDED_TEMPLATE_STABILITY_PX,
+    EXCLUDED_TEMPLATE_STOP_SECONDS,
     TRANSITION_QUARANTINE_MIN_FRAMES,
     UNLOAD_TO_LOAD_QUARANTINE_MIN_FRAMES,
     OUTSIDE_MAPPING_QUARANTINE_SECONDS, SLOT2_BELOW_SLOT3, EXIT_DIRECTION,
@@ -314,6 +317,7 @@ def make_sequence(polygon,size,hand_region=None,*,args=None):
             UNLOAD_ENTRY_UPPER_RIGHT_BAND_PX*min(size[0]/640, size[1]/480)),
         reject_transition_roi_detections=REJECT_TRANSITION_ROI_DETECTIONS,
         reuse_excluded_slot_templates=REUSE_EXCLUDED_SLOT_TEMPLATES,
+        excluded_template_stop_seconds=EXCLUDED_TEMPLATE_STOP_SECONDS,
         excluded_template_stability_px=EXCLUDED_TEMPLATE_STABILITY_PX*min(size[0]/640, size[1]/480),
         transition_quarantine_min_frames=TRANSITION_QUARANTINE_MIN_FRAMES,
         unload_to_load_quarantine_min_frames=UNLOAD_TO_LOAD_QUARANTINE_MIN_FRAMES,
@@ -1009,6 +1013,7 @@ def _run_prediction_once(args,*,on_frame=None,on_log=None,should_stop=None,roi_p
             "partial_exit_min_slots": PARTIAL_EXIT_MIN_SLOTS,"min_motion_ratio": EXIT_MIN_MOTION_RATIO,
             "motion_pause_ratio": MOTION_PAUSE_RATIO,"entry_seconds": NEXT_GROUP_STABLE_SECONDS,
             "entry_stability_ratio": NEXT_GROUP_STABILITY_RATIO,
+            "excluded_template_stop_seconds": EXCLUDED_TEMPLATE_STOP_SECONDS,
             "entry_match_distance_px": NEXT_GROUP_MATCH_DISTANCE_PX,"exit_direction": EXIT_DIRECTION,
             "entry_birth_fraction": NEXT_GROUP_ENTRY_FRACTION},
         "center_source": "yolo_box_centers","initialization_seconds": INITIALIZATION_SECONDS,

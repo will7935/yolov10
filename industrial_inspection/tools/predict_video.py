@@ -46,6 +46,7 @@ SOURCE_VIDEO = Path(r"I:\youyan\test_dataset\测试视频15\camera_B_20260924_09
 # I:\youyan\test_dataset\测试视频15\camera_B_20260924_090636.avi
 # I:\youyan\test_dataset\测试视频16两槽可见\camera_B_20260924_104648.avi
 # I:\youyan\test_dataset\测试视频17两槽可见\camera_B_20260924_135209.avi
+# I:\youyan\test_dataset\测试视频18\camera_B_20260923_065623.avi
 MODEL_WEIGHTS = Path(r"C:\Users\win10\xanylabeling_data\trainer\ultralytics\runs\detect\exp3.5\weights\best.pt")
 
 # 每次在此目录内新建“视频名_时间”文件夹，可重复运行而不覆盖结果。

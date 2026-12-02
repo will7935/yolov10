@@ -113,6 +113,41 @@ class QuartetMatchingTests(unittest.TestCase):
             [box(0, 201), box(2, 203)], numbering, {0: 102})
         self.assertIsNone(result)
 
+    def test_old_quartet_cannot_drop_an_admitted_new_box(self):
+        ordinary = [box(0, 101, REFERENCE+[300, 0]), box(1, 102), box(3, 104)]
+        result, reason = match_excluded_quartet(ordinary,
+            [box(0, 201), box(2, 203)], numbering, {}, old_ids={201, 203})
+        self.assertIsNone(result)
+        self.assertEqual(reason, 'no_template_match')
+
+    def test_unowned_excluded_box_is_preferred_to_old_box_at_same_slot(self):
+        ordinary = [box(i, 101+i) for i in (0, 1, 2)]
+        for excluded in ([box(3, 204), box(3, 304)], [box(3, 304), box(3, 204)]):
+            result, reason = match_excluded_quartet(ordinary, excluded, numbering, {}, old_ids={204})
+            self.assertEqual(reason, 'matched')
+            self.assertEqual(result[-1]['track_id'], 304)
+
+    def test_fewest_old_boxes_wins_even_if_worse_tier_is_ambiguous(self):
+        ordinary = [box(i, 101+i) for i in (0, 1, 2)]
+        result, reason = match_excluded_quartet(ordinary,
+            [box(3, 204), box(3, 205), box(3, 304)], numbering, {}, old_ids={204, 205})
+        self.assertEqual(reason, 'matched')
+        self.assertEqual(result[-1]['track_id'], 304)
+
+    def test_ambiguous_new_choices_do_not_fall_back_to_an_old_box(self):
+        ordinary = [box(i, 101+i) for i in (0, 1, 2)]
+        result, reason = match_excluded_quartet(ordinary,
+            [box(3, 204), box(3, 304), box(3, 305)], numbering, {}, old_ids={204})
+        self.assertIsNone(result)
+        self.assertEqual(reason, 'ambiguous_template_match')
+
+    def test_old_box_can_fill_the_gap_when_the_new_candidate_fails_geometry(self):
+        ordinary = [box(i, 101+i) for i in (0, 1, 2)]
+        result, reason = match_excluded_quartet(ordinary,
+            [box(3, 304, REFERENCE+[300, 0]), box(3, 204)], numbering, {}, old_ids={204})
+        self.assertEqual(reason, 'matched')
+        self.assertEqual(result[-1]['track_id'], 204)
+
     def test_template_match_accepts_translation_and_scale(self):
         points = REFERENCE*1.05+[4, -12]
         result, _ = match_excluded_quartet([box(1, 102, points), box(3, 104, points)],
@@ -164,6 +199,17 @@ class TemplateReuseIntegrationTests(unittest.TestCase):
         sequence, objects, admitted = self.make(enabled=False)
         self.assertEqual(self.review(sequence, objects, admitted), admitted)
         self.assertEqual(sequence.track_store.owner(201), ('load', 1))
+
+    def test_new_quarantined_track_is_used_before_a_closed_owner_at_the_same_slot(self):
+        sequence, objects, admitted = self.make()
+        fresh = box(0, 301)
+        sequence.track_store.observe([fresh, *objects[1:]], .21)
+        sequence._transition_quarantine_track_ids.add(301)
+        sequence._track_rejections[301] = 'transition_roi_quarantine'
+        result = self.review(sequence, [*objects, fresh], admitted)
+        self.assertEqual({obj['track_id'] for obj in result}, {301, 102, 203, 104})
+        self.assertEqual(sequence.track_store.owner(201), ('load', 1))
+        self.assertEqual(sequence.track_store.owner(301), ('load', 2))
 
     def test_all_quarantined_boxes_can_be_released_as_one_quartet(self):
         sequence, objects, _ = self.make(stability_px=15.)

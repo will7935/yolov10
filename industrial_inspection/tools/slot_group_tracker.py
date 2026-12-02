@@ -12,7 +12,8 @@ from scipy.optimize import linear_sum_assignment
 from industrial_inspection.tools.s4_hand_contact import (
     HandContactPolicy, box_overlap_ratio, centered_box, evaluate_s4_contact)
 from industrial_inspection.tools.slot_process_config import (
-    LOAD_ENTRY_QUARTET_REVIEW_FRAMES, LOAD_ENTRY_QUARTET_REVIEW_SECONDS, LOAD_POST_CONTACT_CONFIRM_FRAMES)
+    LOAD_ENTRY_QUARTET_REVIEW_FRAMES, LOAD_ENTRY_QUARTET_REVIEW_SECONDS, LOAD_POST_CONTACT_CONFIRM_FRAMES,
+    ENTRY_MOTION_REVERSAL_REVIEW_SECONDS)
 from industrial_inspection.tools.slot_hand_trajectory import LoadHandTrajectory
 from industrial_inspection.tools.slot_unload_state_review import state_observation
 
@@ -2918,6 +2919,21 @@ class SlotGroupTracker:
             self.load_hand_contact_competing_margin, self.load_hand_contact_competing_ratio)
         is_s4 = slot_index == self._s4_index()
         slot = self.slots[slot_index]
+        entry_prediction = (self.phase == 'unload' and slot.geometry_inferred
+            and box_sizes[slot_index] is None and (
+                (self.points is None and self._entry_points is not None
+                 and slot_index in self._entry_inferred_indices)
+                or not self._region_formal_numbering))
+        if entry_prediction:
+            # snapshot() draws this inferred slot with the median measured size.
+            # Use the same area for contact before formal numbering as well.
+            measured_sizes = [size for size in box_sizes if size is not None]
+            if measured_sizes:
+                box_sizes[slot_index] = np.median(measured_sizes, axis=0)
+            if self._entry_points is None:
+                # The G1 provisional tracker already has an internal layout;
+                # its current points, rather than its initial pose, are drawn.
+                points = self.points
         contact_box = slot.temporary_contact_box_xyxy
         if not is_s4 and contact_box is not None:
             x1, y1, x2, y2 = contact_box
@@ -2930,6 +2946,9 @@ class SlotGroupTracker:
         evidence = evaluate_s4_contact(points, box_sizes, slot_index, hands, policy,
             region=self.s4_hand_region if is_s4 else None, region_expected=region_expected)
         self.s4_contact_diagnostic = evidence.diagnostic()
+        if entry_prediction and box_sizes[slot_index] is not None:
+            self.s4_contact_diagnostic.update(contact_box_source='entry_three_point_geometry',
+                contact_box_xyxy=list(centered_box(points[slot_index], box_sizes[slot_index])))
         if not is_s4 and self.s4_contact_diagnostic["source"] is not None:
             self.s4_contact_diagnostic["source"] = self.s4_contact_diagnostic["source"].replace(
                 "s4_", "predicted_slot_")
@@ -2970,6 +2989,15 @@ class SlotGroupTracker:
             self._advance_hand_contact(slot, now, contact, enabled, slot_index, can_infer=can_infer)
         if not self._is_hand_contact_slot(slot_index):
             return
+        if (slot.load_contact_pending and self.phase == 'unload'
+                and self.points is not None
+                and (not self._region_formal_numbering or (self.group_id == 1
+                     and not any(e.get('action') == 'unload' and e.get('expected_action')
+                                 for e in self.events)))
+                and slot.entry_contact_center is None):
+            # G1 can already have internal numbers while the sequence waits
+            # for its first unload. Keep its contact anchor in both cases.
+            slot.entry_contact_center = self.points[slot_index].copy()
         if slot.load_contact_pending and self._entry_points is not None and slot_index == self._s4_index():
             # The evidence is now valid enough to infer an operation after the
             # hand leaves.  Pin this SlotState before the next geometry frame
@@ -3536,6 +3564,19 @@ class SlotGroupTracker:
         """Hold visual changes until the same track has had time to return to its prior state."""
         seconds = self.visual_reversal_review_seconds
         events = history if current is None else [*history, current]
+        initialized_at = self.initialization.get('initialized_at')
+        for event in events:
+            if not event.get('inferred') and self.track_store is not None:
+                motion = self.track_store.motion_evidence(event.get('byte_track_id'), event['confirmed_at'])
+                if motion:
+                    event.setdefault('motion_support_track_ids', motion)
+            if (seconds and self.phase == 'unload' and event['action'] == 'unload'
+                    and not event.get('inferred') and event.get('motion_support_track_ids')
+                    and event.get('reason') != 'detected_after_hand_contact'
+                    and event.get('hand_contact_since') is None
+                    and (self.points is None or initialized_at is not None
+                         and event['confirmed_at'] < initialized_at)):
+                event['entry_motion_review_seconds'] = max(seconds, ENTRY_MOTION_REVERSAL_REVIEW_SECONDS)
         contact = self.s4_load_contact_lookback
         if slot.slot_id == 4 and contact is not None:
             visual = current or slot.pending_visual_event
@@ -3554,16 +3595,22 @@ class SlotGroupTracker:
             visual = event["from"] in ("filled", "empty") and not event.get("inferred")
             pending = slot.pending_visual_event
             if pending is not None:
+                window = pending.get('entry_motion_review_seconds', seconds)
                 observed_since = (slot.confirmed_since if event is current
                     and slot.confirmed_at == event["confirmed_at"] else event["time_upper"])
                 if (visual and event["confirmed_at"] > pending["confirmed_at"]
-                        and observed_since <= pending["confirmed_at"]+seconds+1e-9
+                        and observed_since <= pending["confirmed_at"]+window+1e-9
+                        and (observed_since <= pending["confirmed_at"]+seconds+1e-9
+                             or event.get('motion_support_track_ids')
+                             and event.get('reason') != 'detected_after_hand_contact'
+                             and event.get('hand_contact_since') is None)
                         and event["from"] == pending["to"] and event["to"] == pending["from"]
                         and event.get("byte_track_id") == pending.get("byte_track_id")):
                     slot.pending_visual_event = None
                     if self.track_store is not None:
                         self.track_store.discard_visual_events(event.get("byte_track_id"),
-                            (self.phase, self.group_id), (pending, event))
+                            (self.phase, self.group_id), (pending, event),
+                            reason='entry_motion_visual_reversal' if window > seconds else None)
                     continue
                 ready.append(self._release_visual_event(slot, now))
             if visual and (event is not current or review_current):
@@ -3572,7 +3619,7 @@ class SlotGroupTracker:
                 ready.append(event)
         pending = slot.pending_visual_event
         if pending is not None:
-            deadline = pending["confirmed_at"]+seconds+1e-9
+            deadline = pending["confirmed_at"]+pending.get('entry_motion_review_seconds', seconds)+1e-9
             confirming_reversal = (slot.confirmed == pending["to"] and slot.candidate == pending["from"]
                 and slot.candidate_visual_track_id == pending.get("byte_track_id")
                 and slot.candidate_since is not None and slot.candidate_since <= deadline)
@@ -3866,17 +3913,21 @@ class SlotGroupTracker:
                 self.load_trajectory.observe_empty(slot.slot_id, now, self.minimum_frames)
             else:
                 self.load_trajectory.break_empty_run(slot.slot_id)
-        verify_entry_full = (self._entry_points is not None and pending_contact
-                             and slot.confirmed == "filled" and slot.entry_contact_center is not None)
+        entry_layout = (self._entry_points if self._entry_points is not None else
+            self.points if self.phase == 'unload' and slot.entry_contact_center is not None else None)
+        verify_entry_full = (entry_layout is not None and pending_contact
+                             and slot.confirmed == "filled"
+                             and slot.entry_contact_center is not None)
         if verify_entry_full:
             if contact:
                 slot.entry_contact_saw_filled = False
             if state == "filled":
-                layout = np.asarray(self._entry_points).copy()
+                layout = np.asarray(entry_layout).copy()
                 layout[slot_index] = obj["center"]
                 order = self._entry_numbering_order(layout)
+                gate = self._entry_gate if self._entry_gate is not None else self._spacing()*self.match_distance_ratio
                 if (obj.get("detection_source") == "local_crop"
-                        or np.linalg.norm(layout[slot_index]-slot.entry_contact_center) > self._entry_gate*.5
+                        or np.linalg.norm(layout[slot_index]-slot.entry_contact_center) > gate*.5
                         or not valid_slot_geometry(layout)
                         or order is None or order[3] != slot_index):
                     state, reason = "unknown", "entry_s4_filled_position_mismatch"

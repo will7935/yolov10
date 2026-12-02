@@ -51,6 +51,7 @@ UNLOAD_ENTRY_UPPER_RIGHT_MIN_X_RATIO = 500 / 640  # 右上窄带的起始横坐�
 UNLOAD_ENTRY_UPPER_RIGHT_BAND_PX = 12.0  # 640×480下沿ROI上边沿向内的距离，0关闭
 REJECT_TRANSITION_ROI_DETECTIONS = True # 换组时隔离有稳定旧组证据的未绑定ID，并启用短时空间隔离
 REUSE_EXCLUDED_SLOT_TEMPLATES = True # 用本工序已有模板唯一核验被旧组/交接隔离排除的真实框
+EXCLUDED_TEMPLATE_STOP_SECONDS = .3 # 下料新组借用仍属旧组的框前，四框几何需稳定的时长；其他复用沿用原门槛，0关闭额外等待
 EXCLUDED_TEMPLATE_STABILITY_PX = 0.0 # 0沿用原槽间距比例；正数为640×480下复用位移容差下限，按分辨率缩放
 TRANSITION_QUARANTINE_MIN_FRAMES = 9 # 未绑定ID在旧组ROI内累计真实出现至少此帧数，才持续隔离
 UNLOAD_TO_LOAD_QUARANTINE_MIN_FRAMES = 13 # 仅在下料G5切换到上料G1时用于未绑定ID
@@ -81,6 +82,7 @@ MATCH_DISTANCE_RATIO = .46    # 匹配门限=最近两槽间距×此比例；放
 CONFIRM_SECONDS = 0.0          # 槽位空/满状态不再设置时间门槛，只按MIN_CONFIRM_FRAMES确认
 MIN_CONFIRM_FRAMES = 4
 VISUAL_REVERSAL_REVIEW_SECONDS = .5  # 同槽短时间内确认空满往返时撤销这对视觉变化
+ENTRY_MOTION_REVERSAL_REVIEW_SECONDS = 1.2  # 仅正式编号前、有共同运动证据的视觉下料候选
 IDENTITY_LOST_SECONDS = 1.2   # 连续无匹配超时，锁定为unknown，避免下一组继承旧编号
 CONFLICT_CONF_MARGIN = .15    # 同位置空/满分数差小于该值时，输出unknown
 HAND_OVERLAP_RATIO = .2       # 手遮挡槽框达到此比例，或覆盖中心时，暂停该槽状态确认

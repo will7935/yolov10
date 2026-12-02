@@ -35,9 +35,11 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-DEFAULT_SOURCE_DIR = Path(r"I:\德州有研视频数据集\第二次数据\2026-09-24")
-DEFAULT_OUTPUT_DIR = Path(r"I:\youyan\test_dataset\9-24测试视频")
-DEFAULT_WEIGHTS = Path(r"C:\Users\win10\xanylabeling_data\trainer\ultralytics\runs\detect\exp3.3\weights\best.pt")
+DEFAULT_SOURCE_DIR = Path(r"I:\youyan\test_dataset\四框复用混组")
+# I:\德州有研视频数据集\第二次数据\2026-09-24
+DEFAULT_OUTPUT_DIR = Path(r"I:\youyan\test_dataset\四框复用混组")
+# I:\youyan\test_dataset\9-24测试视频
+DEFAULT_WEIGHTS = Path(r"C:\Users\win10\xanylabeling_data\trainer\ultralytics\runs\detect\exp3.5\weights\best.pt")
 DEFAULT_ROI_FILE = PROJECT_ROOT / "industrial_inspection" / "configs" / "slot_roi.json"
 DEFAULT_S4_HAND_REGION_FILE = PROJECT_ROOT / "industrial_inspection" / "configs" / "s4_hand_region.json"
 DEFAULT_DEVICE = "0"

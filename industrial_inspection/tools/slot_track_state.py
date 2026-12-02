@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from collections import deque
 from dataclasses import dataclass, field
 from math import dist
 
@@ -170,6 +171,8 @@ class SlotTrackStateStore:
         self._edge_tracks = {}
         self._edge_inside_ids = set()
         self._edge_frame_at = None
+        self._motion_history = deque()
+        self._motion_evidence = {}
 
     def __deepcopy__(self, memo):
         return self
@@ -177,6 +180,7 @@ class SlotTrackStateStore:
     def observe(self, objects, now, enabled=True, reentry_allowed=None):
         hands = [o for o in objects if o['class_name'] == 'hand']
         candidates = self.rules._candidates(objects)
+        self._observe_motion(candidates, now, enabled, hands)
         accepted = {obj.get('track_id') for obj in candidates}
         self.rejected = {obj['track_id']: 'duplicate_slot_detection' for obj in objects
                          if obj['class_name'] in SLOT_STATES and obj.get('track_id') is not None
@@ -234,6 +238,9 @@ class SlotTrackStateStore:
                                            self.rules.confirm_seconds, self.rules.minimum_frames,
                                            visual_track_id=track_id)
             if event is not None:
+                motion = self.motion_evidence(track_id, now)
+                if motion:
+                    event['motion_support_track_ids'] = motion
                 if obj.get('unload_state_review') is not None:
                     event['unload_state_review'] = obj['unload_state_review']
                 record['events'].append({**event, 'byte_track_id': track_id})
@@ -244,6 +251,42 @@ class SlotTrackStateStore:
                                         self.rules.confirm_seconds, self.rules.minimum_frames)
                 record['reliable_since'], record['reliable_count'] = None, 0
         self._seen_this_frame = seen
+
+    def _observe_motion(self, candidates, now, enabled, hands):
+        """Require two real centers to move together; one shrinking box is insufficient."""
+        if not enabled:
+            self._motion_history.clear()
+            self._motion_evidence.clear()
+            return
+        measured = {obj['track_id']: obj for obj in candidates if obj.get('track_id') is not None
+                    and not obj['conflict'] and obj.get('detection_source') != 'local_crop'
+                    and not self.rules._occluded(obj, hands)}
+        points = {tid: np.asarray(obj['center'], dtype=float) for tid, obj in measured.items()}
+        classes = {tid: obj['class_name'] for tid, obj in measured.items()}
+        history = self._motion_history
+        history.append((now, points, classes))
+        while history and now-history[0][0] > .35:
+            history.popleft()
+        heights = [obj['xyxy'][3]-obj['xyxy'][1] for obj in measured.values()]
+        threshold = max(4., .12*float(np.median(heights))) if heights else 4.
+        for at, previous, prior_classes in history:
+            if now-at < .15:
+                continue
+            vectors = {tid: point-previous[tid] for tid, point in points.items() if tid in previous
+                       and np.linalg.norm(point-previous[tid]) >= threshold}
+            for tid, vector in vectors.items():
+                for peer, other in vectors.items():
+                    if (tid != peer and classes[peer] == prior_classes[peer]
+                            and .5 <= np.linalg.norm(vector)/np.linalg.norm(other) <= 2.
+                            and np.dot(vector, other) >= .8*np.linalg.norm(vector)*np.linalg.norm(other)):
+                        self._motion_evidence[tid] = (now, [tid, peer])
+                        break
+        self._motion_evidence = {tid: value for tid, value in self._motion_evidence.items()
+                                 if now-value[0] <= .35}
+
+    def motion_evidence(self, track_id, at):
+        evidence = self._motion_evidence.get(track_id)
+        return list(evidence[1]) if evidence is not None and 0 <= at-evidence[0] <= .35 else []
 
     def observe_roi_edge(self, objects, now, identity, enabled, blocked_ids):
         """Keep edge evidence separate from the normal track state and geometry."""
@@ -449,11 +492,14 @@ class SlotTrackStateStore:
         if record is not None and record['slot_id'] is None:
             self.discard_visual_events(track_id, identity, events)
 
-    def discard_visual_events(self, track_id, identity, events):
+    def discard_visual_events(self, track_id, identity, events, *, reason=None):
         """Remove cancelled evidence while preserving the import indices of surviving changes."""
         record = self.tracks.get(track_id)
         if record is None or record['owner'] not in (None, identity):
             return
+        if reason is not None:
+            record.setdefault('motion_reversal_reviews', []).append(
+                {'reason': reason, 'events': deepcopy(list(events))})
         cancelled = {(event['action'], event['confirmed_at']) for event in events}
         retained = [(index, event) for index, event in enumerate(record['events'])
                     if (event['action'], event['confirmed_at']) not in cancelled]
@@ -503,6 +549,7 @@ class SlotTrackStateStore:
             return None
         state, owner = record['state'], record['owner']
         return dict(byte_track_id=track_id,
+                    motion_reversal_reviews=deepcopy(record.get('motion_reversal_reviews', [])),
                     track_segment_index=record.get('segment_index', 0),
                     logical_track_id=record.get('logical_track_id', track_id),
                     reidentified_from_track_id=record.get('reidentified_from_track_id'),

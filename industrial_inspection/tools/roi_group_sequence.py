@@ -13,7 +13,8 @@ from industrial_inspection.tools.slot_group_tracker import (
 from industrial_inspection.tools.slot_s4_load_lookback import S4LoadLookback
 from industrial_inspection.tools.slot_track_state import InitialEdgeSlot, SlotTrackStateStore
 from industrial_inspection.tools.slot_two_point_contact import TwoPointHandContact
-from industrial_inspection.tools.slot_template_reuse import inconsistent_bound_ids, match_excluded_quartet
+from industrial_inspection.tools.slot_template_reuse import (
+    inconsistent_bound_ids, match_excluded_quartet, match_excluded_triplet)
 
 
 class RoiGroupSequence:
@@ -34,6 +35,7 @@ class RoiGroupSequence:
                  reject_transition_roi_detections=True, transition_quarantine_min_frames=4,
                  reuse_excluded_slot_templates=False,
                  excluded_template_stability_px=0.0,
+                 excluded_template_stop_seconds=0.0,
                  unload_to_load_quarantine_min_frames=None,
                  require_first_unload_event_for_g1=False,
                  outside_mapping_quarantine_seconds=3.0,
@@ -88,7 +90,11 @@ class RoiGroupSequence:
         self.reject_transition_roi_detections = bool(reject_transition_roi_detections)
         self.reuse_excluded_slot_templates = bool(reuse_excluded_slot_templates)
         self.excluded_template_stability_px = float(excluded_template_stability_px)
+        if not np.isfinite(excluded_template_stop_seconds) or excluded_template_stop_seconds < 0:
+            raise ValueError('excluded_template_stop_seconds must be finite and nonnegative')
+        self.excluded_template_stop_seconds = float(excluded_template_stop_seconds)
         self._excluded_template_review = None
+        self._excluded_triplet_review = None
         self._excluded_template_diagnostic = {'status': 'waiting'}
         self.transition_quarantine_min_frames = int(transition_quarantine_min_frames)
         self.unload_to_load_quarantine_min_frames = int(unload_to_load_quarantine_min_frames)
@@ -1659,10 +1665,84 @@ class RoiGroupSequence:
             admitted.append(recovered)
         return admitted, recovered
 
+    def _reuse_excluded_triplet(self, admitted, tracker, ordinary, excluded, reference, numbering, now):
+        """Restore a third real unload slot after two consecutive unique matches."""
+        previous, self._excluded_triplet_review = self._excluded_triplet_review, None
+        identity = (tracker.phase, tracker.group_id)
+        support_ids = tuple(obj['track_id'] for obj in ordinary)
+        established = {tid for i, tid in enumerate(tracker._entry_track_ids)
+                       if tid is not None and i not in tracker._entry_inferred_indices}
+
+        def reliable(obj):
+            record = self.track_store.tracks[obj['track_id']]
+            return (record['reliable_since'] is not None
+                    and record['reliable_count'] >= tracker.initialization_frames
+                    and now-record['reliable_since']+1e-9 >= tracker.initialization_seconds
+                    and not tracker._occluded(obj, self._hands))
+
+        if (established != set(support_ids) or not all(reliable(obj) for obj in ordinary)
+                or any(self.track_store.tracks[tid].get('template_reuse_identity') == identity
+                       for tid in support_ids)):
+            return None
+        excluded = [obj for obj in excluded if reliable(obj)
+                    and not self._in_unload_entry_upper_right_band(obj['center'])]
+        match, reason = match_excluded_triplet(ordinary, excluded, reference, numbering,
+                                              self.contour, fit_ratio=self.entry_stability_ratio)
+        diagnostic = dict(status=reason, stable_frames=0, required_frames=2)
+        self._excluded_template_diagnostic = diagnostic
+        tracker.initialization['excluded_triplet_recovery'] = diagnostic
+        if match is None:
+            return None
+        candidate = match['candidate']
+        measured = np.asarray([obj['center'] for obj in [*ordinary, candidate]])
+        predicted, _ = tracker._infer_entry_s4(measured, self.contour,
+            support_track_ids=[*support_ids, candidate['track_id']])
+        if predicted is None or self._distance(predicted) < 0:
+            diagnostic['status'] = 'incompatible_three_point_prediction'
+            return None
+        layout = np.vstack((measured, predicted))
+        ordering = tracker._numbering_order_with_predicted_s4(layout, {3})
+        if (not valid_slot_geometry(layout) or ordering is None
+                or tuple(np.argsort(ordering)[:3]) != match['roles']):
+            diagnostic['status'] = 'incompatible_three_point_numbering'
+            return None
+        key = (identity, support_ids, candidate['track_id'], match['roles'])
+        spacing = np.min(np.linalg.norm(measured[:, None]-measured[None, :], axis=2)
+                         [np.triu_indices(3, 1)])
+        consecutive = (previous is not None and previous['key'] == key
+            and 0 < now-previous['at'] <= .25
+            and np.max(np.linalg.norm(measured-previous['points'], axis=1))
+                <= spacing*self.entry_stability_ratio)
+        count = previous['count']+1 if consecutive else 1
+        self._excluded_triplet_review = dict(key=key, at=now, points=measured.copy(), count=count)
+        diagnostic.update(status='confirming_triplet', stable_frames=count,
+            support_track_ids=list(support_ids), track_id=candidate['track_id'],
+            slot_ids=[role+1 for role in match['roles']], fit_error_px=match['fit_error_px'])
+        if count < 2:
+            return admitted
+        tid = candidate['track_id']
+        record = self.track_store.tracks[tid]
+        if record['owner'] not in (None, identity):
+            self.track_store.split_reused_id(tid, record, match['roles'][2]+1, now, now,
+                                            method='excluded_slot_triplet_match')
+        self.track_store.bind(tid, identity)
+        self.track_store.tracks[tid]['template_reuse_identity'] = identity
+        self._transition_quarantine_track_ids.discard(tid)
+        self._transition_recheck_ids.discard(tid)
+        self._track_rejections.pop(tid, None)
+        diagnostic['status'] = 'reused_triplet'
+        self._group_events.append(dict(type='excluded_slot_reused_by_triplet', phase=tracker.phase,
+            group_id=tracker.group_id, at=now, track_id=tid,
+            support_track_ids=list(support_ids), slot_ids=diagnostic['slot_ids'],
+            missing_slot_id=match['missing_slot_id'], fit_error_px=match['fit_error_px']))
+        self._excluded_triplet_review = None
+        return [*admitted, candidate]
+
     def _reuse_excluded_by_template(self, raw, admitted, tracker, now):
         """One geometry review for closed-owner and transition-quarantined boxes."""
         def waiting(reason):
             self._excluded_template_review = None
+            self._excluded_triplet_review = None
             self._excluded_template_diagnostic = {'status': reason}
             return admitted
 
@@ -1712,6 +1792,7 @@ class RoiGroupSequence:
         normal = tracker._candidates(admitted)
         ordinary = [obj for obj in normal if reliable(obj)
                    and self.track_store.owner(obj.get('track_id')) in (None, identity)]
+        ordinary.sort(key=lambda obj: obj['track_id'])
         ids = {obj.get('track_id') for obj in normal}
         candidates = tracker._candidates(raw)
         excluded = [obj for obj in candidates if obj.get('track_id') not in ids
@@ -1720,10 +1801,20 @@ class RoiGroupSequence:
                 'previous_group_track', 'transition_roi_quarantine')
             and self.track_store.owner(obj.get('track_id')) in (None, identity, *self.track_store.closed)
             and reliable(obj)]
+        if tracker.points is None and tracker.phase == 'unload' and len(normal) == len(ordinary) == 2:
+            triplet = self._reuse_excluded_triplet(
+                admitted, tracker, ordinary, excluded, reference, numbering, now)
+            if triplet is not None:
+                self._excluded_template_review = None
+                return triplet
+        self._excluded_triplet_review = None
         candidate_ids = {obj['track_id'] for obj in [*ordinary, *excluded]}
         locked = ({i: tid for i, tid in enumerate(tracker.byte_track_ids) if tid in candidate_ids}
                   if tracker.points is not None else {})
-        ordered, reason = match_excluded_quartet(ordinary, excluded, numbering, locked)
+        old_ids = {obj['track_id'] for obj in excluded
+                   if self.track_store.owner(obj['track_id']) not in (None, identity)}
+        ordered, reason = match_excluded_quartet(ordinary, excluded, numbering, locked,
+                                               old_ids=old_ids)
         if ordered is None:
             return waiting(reason)
         if all(obj['track_id'] in ids for obj in ordered):
@@ -1743,8 +1834,13 @@ class RoiGroupSequence:
         self._excluded_template_review = review
         self._excluded_template_diagnostic = dict(status='confirming', track_ids=list(key[1]),
                                                   stable_frames=review['count'])
+        required_seconds = max(tracker.geometry_initialization_seconds,
+            self.excluded_template_stop_seconds
+            if (tracker.points is None and tracker.phase == 'unload'
+                and any(obj['track_id'] in old_ids for obj in ordered)) else 0.)
+        self._excluded_template_diagnostic['required_stable_seconds'] = required_seconds
         if (review['count'] < tracker.initialization_frames
-                or now-review['since']+1e-9 < tracker.geometry_initialization_seconds):
+                or now-review['since']+1e-9 < required_seconds):
             return admitted
         recovered = []
         for index, obj in enumerate(ordered):
