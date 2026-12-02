@@ -432,6 +432,7 @@ class SlotGroupTracker:
         self._load_corner_history = None
         self._load_verified_empty_slots = set()
         self._missing_load_contact_index = None
+        self.load_hand_contact_resolver = None
         self.initialization_seconds, self.initialization_frames = initialization_seconds, initialization_frames
         self.geometry_initialization_seconds = (initialization_seconds if
             geometry_initialization_seconds is None else geometry_initialization_seconds)
@@ -3900,6 +3901,15 @@ class SlotGroupTracker:
             roi_contour, tuple(point), False) >= 0)
         contact_allowed = self.phase != "load" or slot_index in self.inferred_load_contact_indices()
         contact_enabled = contact_allowed and enabled and record_load_contact and inside and not self.identity_lost
+        if self.load_hand_contact_resolver is not None:
+            extra_hands, attempt = self.load_hand_contact_resolver(
+                self, slot_index, hands, now, contact, contact_enabled)
+            if extra_hands:
+                hands = [*hands, *extra_hands]
+                contact = self._hand_contact(slot_index, hands)
+            if attempt is not None:
+                attempt['contact_accepted'] = bool(contact)
+                attempt['contact_diagnostic'] = dict(self.s4_contact_diagnostic or {})
         contact_diagnostic = self.s4_contact_diagnostic or {}
         prediction_contact = temporary_contact_box is not None and contact_diagnostic.get(
             "temporary_contact_detected", False)

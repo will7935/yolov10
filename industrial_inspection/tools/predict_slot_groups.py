@@ -36,6 +36,10 @@ from industrial_inspection.tools.slot_perspective_numbering import SlotPerspecti
 from industrial_inspection.tools.slot_process_config import LOAD_NUMBERING_CALIBRATION_FILE
 from industrial_inspection.tools.slot_process_config import UNLOAD_STATE_REVIEW_ENABLED, UNLOAD_STATE_REVIEW_WEIGHTS
 from industrial_inspection.tools.slot_unload_state_review import PremappingUnloadReview
+from industrial_inspection.tools.slot_load_contact_redetection import LoadContactHandRedetection
+from industrial_inspection.tools.slot_process_config import (
+    LOAD_CONTACT_HAND_REDETECT_ENABLED, LOAD_CONTACT_HAND_REDETECT_SECONDS,
+    LOAD_CONTACT_HAND_REDETECT_WEIGHTS)
 from industrial_inspection.tools.slot_process_config import TWO_POINT_UPPER_S3_SOURCES
 from industrial_inspection.tools.slot_process_config import LOAD_ORBIT_ROTATION_SOURCES, LOAD_ORBIT_ROTATION_DEGREES
 from industrial_inspection.tools.slot_roi import draw_roi, pixel_polygon, load_roi, select_roi
@@ -888,15 +892,30 @@ def _run_prediction_once(args,*,on_frame=None,on_log=None,should_stop=None,roi_p
     finally:
         torch.load = original_load
     names = model.names if isinstance(model.names, dict) else dict(enumerate(model.names))
-    def load_state_review_model():
+    auxiliary_models = {}
+    def load_auxiliary_model(weights):
+        key = str(Path(weights).resolve())
+        if key in auxiliary_models:
+            return auxiliary_models[key]
         torch.load = trusted_load
         try:
-            auxiliary, auxiliary_architecture = base.load_detection_model(UNLOAD_STATE_REVIEW_WEIGHTS)
+            auxiliary, auxiliary_architecture = base.load_detection_model(weights)
         finally:
             torch.load = original_load
-        log(f"下料局部状态复核已加载：{UNLOAD_STATE_REVIEW_WEIGHTS}")
+        auxiliary_models[key] = (auxiliary, auxiliary_architecture)
+        log(f"局部复核辅助模型已加载：{weights}")
+        return auxiliary, auxiliary_architecture
+    def load_state_review_model():
+        auxiliary, auxiliary_architecture = load_auxiliary_model(UNLOAD_STATE_REVIEW_WEIGHTS)
         summary['unload_state_review']['architecture'] = auxiliary_architecture
         return auxiliary
+    hand_redetector = (LoadContactHandRedetection(
+        lambda: load_auxiliary_model(LOAD_CONTACT_HAND_REDETECT_WEIGHTS)[0], thresholds.hand,
+        window_seconds=LOAD_CONTACT_HAND_REDETECT_SECONDS, crop_size=(180, 140),
+        imgsz=320, device=args.device, iou=args.nms_iou)
+        if LOAD_CONTACT_HAND_REDETECT_ENABLED else None)
+    def resolve_load_contact_hand(tracker, index, hands, now, primary_contact, enabled):
+        return hand_redetector.resolve(frame, tracker, index, hands, now, primary_contact, enabled)
     state_reviewer = (PremappingUnloadReview(load_state_review_model, thresholds.slot_state,
         crop_size=LOCAL_REDETECT_CROP_SIZE, imgsz=LOCAL_REDETECT_IMAGE_SIZE,
         device=args.device, iou=args.nms_iou, conflict_margin=CONFLICT_CONF_MARGIN,
@@ -1063,6 +1082,10 @@ def _run_prediction_once(args,*,on_frame=None,on_log=None,should_stop=None,roi_p
             "load_scope": "third_support_for_provisional_three_point_preview",
             "crop_size_wh": list(LOCAL_REDETECT_CROP_SIZE),"imgsz": LOCAL_REDETECT_IMAGE_SIZE,
             "conf": thresholds.slot_state,"hand_conf": thresholds.hand,"match_distance": "same_as_slot_tracker"},
+        "load_contact_hand_redetection": {"enabled": hand_redetector is not None,
+            "weights": str(LOAD_CONTACT_HAND_REDETECT_WEIGHTS),
+            "window_seconds": LOAD_CONTACT_HAND_REDETECT_SECONDS,
+            "crop_size_wh": [180, 140], "imgsz": 320, "hand_conf": thresholds.hand},
         "two_point_hand_contact_config": {"extension_multiplier": TWO_POINT_EXTENSION_MULTIPLIER,
             "orbit_clockwise_degrees": (tracker.two_point_hand_contact.orbit_degrees
                 if tracker.two_point_hand_contact is not None else None),
@@ -1320,6 +1343,11 @@ def _run_prediction_once(args,*,on_frame=None,on_log=None,should_stop=None,roi_p
                         and not sequence.is_retired_track(item["track_id"])]
                     reach_hand = (recover_load_reach_hand(model, frame, tracked_raw, sequence, args, thresholds,
                                                          local_policy) if enabled and local_policy.enabled else None)
+                    if hand_redetector is not None:
+                        hand_redetector.attempts = []
+                        for contact_tracker in (sequence.tracker, sequence.pending_tracker):
+                            if contact_tracker is not None:
+                                contact_tracker.load_hand_contact_resolver = resolve_load_contact_hand
                     snapshot = sequence.update(objects,timestamp,observations_enabled=enabled,
                         s4_position_candidates=s4_position_candidates, entry_load_reach_hand=reach_hand,
                         entry_position_candidates=entry_position_candidates,
@@ -1328,6 +1356,8 @@ def _run_prediction_once(args,*,on_frame=None,on_log=None,should_stop=None,roi_p
                         load_support_resolver=find_load_preview_support if local_policy.enabled else None)
                     inspection_processed += 1
                     snapshot['unload_state_review_attempts'] = state_review_attempts
+                    if hand_redetector is not None:
+                        snapshot['load_contact_hand_redetection'] = hand_redetector.attempts
                 else:
                     local_attempts = []
                     if inspection.closed_at is not None and not sequence_finished:
