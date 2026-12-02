@@ -344,7 +344,8 @@ class SlotGroupTracker:
                  allow_three_point_initialization=None, s4_hand_region=None,
                  unload_entry_numbering_seconds=None, machine_center=None,
                  require_unload_event_before_numbering=False,
-                 visual_reversal_review_seconds=0.0, load_trajectory_enabled=False):
+                 visual_reversal_review_seconds=0.0, load_trajectory_enabled=False,
+                 unload_empty_minimum_frames=None):
         if group_count != 5 or not 1 <= group_id <= group_count:
             raise ValueError("当前流程固定五组，group_id 必须在1..5之间")
         if phase not in ("load", "unload") or sorted(clockwise) != [1, 2, 3, 4]:
@@ -404,6 +405,8 @@ class SlotGroupTracker:
         self.visual_reversal_review_seconds = float(visual_reversal_review_seconds)
         self.match_distance_ratio, self.confirm_seconds = match_distance_ratio, confirm_seconds
         self.minimum_frames, self.lost_seconds = minimum_frames, lost_seconds
+        self.unload_empty_minimum_frames = (minimum_frames if unload_empty_minimum_frames is None
+                                            else max(minimum_frames, int(unload_empty_minimum_frames)))
         self.conflict_margin, self.hand_overlap, self.ambiguity_ratio = conflict_margin, hand_overlap, ambiguity_ratio
         self.slots = [SlotState(i+1) for i in range(4)]
         self.events = []
@@ -1160,6 +1163,13 @@ class SlotGroupTracker:
         return self.points is not None and contact is not None and contact.uses_orbit(self)
 
     def _is_hand_contact_slot(self, slot_index):
+        if self.phase == 'unload':
+            slot = self.slots[slot_index]
+            if slot.load_contact_pending or (slot.prediction_contact is not None and slot.prediction_contact.pending):
+                # Keep evidence already earned on a genuinely inferred corner
+                # available for visual verification after real-box recovery.
+                return True
+            return slot.geometry_inferred and slot_index == self._hand_contact_index()
         if self._orbit_contact_enabled():
             return slot_index in self.inferred_load_contact_indices()
         return slot_index == self._hand_contact_index()
@@ -1187,6 +1197,11 @@ class SlotGroupTracker:
                     and slot.confirmed == "empty")):
             return index
         return None
+
+    def visual_confirmation_frames(self, state, baseline, *, phase=None):
+        if (self.phase if phase is None else phase) == 'unload' and baseline == 'filled' and state == 'empty':
+            return self.unload_empty_minimum_frames
+        return self.minimum_frames
 
     def _expire_entry_tracks(self, now, *, excluded_track_ids=()):
         """失联临时点不能一直占用四槽名额；历史随保留轨迹一起映射。"""
@@ -1989,6 +2004,7 @@ class SlotGroupTracker:
                       load_trajectory_enabled=self.load_trajectory_enabled,
                       match_distance_ratio=self.match_distance_ratio, confirm_seconds=self.confirm_seconds,
                       minimum_frames=self.minimum_frames, lost_seconds=self.lost_seconds,
+                      unload_empty_minimum_frames=self.unload_empty_minimum_frames,
                       conflict_margin=self.conflict_margin, hand_overlap=self.hand_overlap,
                       ambiguity_ratio=self.ambiguity_ratio,
                       initialization_seconds=self.initialization_seconds,
@@ -2326,6 +2342,7 @@ class SlotGroupTracker:
             self._provisional = SlotGroupTracker(points, group_id=self.group_id, phase=self.phase,
                 clockwise=self.clockwise, match_distance_ratio=self.match_distance_ratio,
                 confirm_seconds=self.confirm_seconds, minimum_frames=self.minimum_frames,
+                unload_empty_minimum_frames=self.unload_empty_minimum_frames,
                 lost_seconds=self.lost_seconds, conflict_margin=self.conflict_margin,
                 hand_overlap=self.hand_overlap, ambiguity_ratio=self.ambiguity_ratio,
                 load_hand_contact_enabled=self.load_hand_contact_enabled,
@@ -2944,6 +2961,9 @@ class SlotGroupTracker:
     def _hand_contact(self, slot_index, hands):
         """策略只返回接触证据；计时、状态和事件仍由当前跟踪器统一管理。"""
         if not self._is_hand_contact_slot(slot_index):
+            if self.phase == 'unload' and slot_index == self._hand_contact_index():
+                self.s4_contact_diagnostic = dict(contact_detected=False,
+                    decision_reason='measured_slot_requires_visual_state')
             return False
         if self.phase == 'load' and self.load_trajectory.blocks_inference(slot_index+1):
             self._clear_load_contact(self.slots[slot_index])
@@ -3104,6 +3124,8 @@ class SlotGroupTracker:
             return
         if not self.load_hand_contact_enabled:
             return
+        if self.phase == 'unload' and not slot.geometry_inferred and not slot.load_contact_pending:
+            return
         # Any previously confirmed empty/filled slot can change after contact;
         # do not limit contact evidence to the nominal phase target.
         eligible = slot.confirmed in ("unknown", "empty", "filled")
@@ -3114,6 +3136,8 @@ class SlotGroupTracker:
             # A new gesture must not inherit the timing of an earlier edge-only contact.
             if now-slot.load_contact_released_at > self.lost_seconds or (contact and not slot.load_contact_can_infer):
                 self._clear_load_contact(slot)
+                if self.phase == 'unload' and not slot.geometry_inferred:
+                    return
         if contact:
             slot.load_contact_released_at = None
             slot.load_contact_last_seen = now
@@ -3758,7 +3782,8 @@ class SlotGroupTracker:
             slot.candidate = "unknown"
         current = slot.observe(state, now, obj["confidence"] if reliable else None,
             "detected" if reliable else "unload_reversal_waiting_for_track",
-            self.confirm_seconds, self.minimum_frames, visual_track_id=track_id if reliable else None)
+            self.confirm_seconds, self.visual_confirmation_frames(state, slot.confirmed),
+            visual_track_id=track_id if reliable else None)
         if current is not None and state == "empty" and current["time_upper"] <= deadline+1e-9:
             current.update(byte_track_id=track_id)
             return self._review_visual_events(slot, [], current, now)
@@ -4054,7 +4079,7 @@ class SlotGroupTracker:
                 and not any(e["slot_id"] == slot.slot_id and e["action"] == self.phase
                             for e in (self._entry_events if self._entry_points is not None else self.events))):
             contact_evidence = two_point_evidence
-        minimum_frames = self.minimum_frames
+        minimum_frames = self.visual_confirmation_frames(state, prior_confirmed)
         if (self.phase == "load" and contact_enabled and not contact
                 and prior_confirmed == "empty" and state == "filled"):
             prediction = slot.prediction_contact

@@ -2315,6 +2315,7 @@ class RoiGroupSequence:
             if observations_enabled:
                 self._split_reused_track_ids(objects, now)
             self.track_store.observe(objects, now, observations_enabled,
+                phase=self.tracker.phase,
                 reentry_allowed=lambda center: self._distance(center) >= self.margin and (
                     self._entry_progress(center) is None
                     or self._entry_progress(center) <= self.entry_birth_fraction))

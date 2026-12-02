@@ -1,0 +1,107 @@
+"""Reject five-frame empty bursts and contact inference on held real slots."""
+import unittest
+import numpy as np
+from industrial_inspection.tools.slot_group_tracker import SlotGroupTracker
+from industrial_inspection.tools.slot_track_state import SlotTrackStateStore
+from industrial_inspection.tools.test_slot_group_tracker import CENTERS, detection
+
+
+class UnloadEmptyAndContactTests(unittest.TestCase):
+    def tracker(self, phase='unload'):
+        return SlotGroupTracker(CENTERS, phase=phase, group_id=2, confirm_seconds=0., minimum_frames=4,
+            unload_empty_minimum_frames=6, load_hand_contact_seconds=0.,
+            load_hand_contact_competing_slot_enabled=False)
+
+    def filled_baseline(self, tracker):
+        objects=[detection(i,'filled',track_id=i) for i in (1,2,3,4)]
+        for now in (0.,.05,.1,.15):
+            tracker.update(objects,now)
+        return objects
+
+    def test_five_empty_frames_preserve_full_and_six_confirm_empty(self):
+        tracker=self.tracker()
+        objects=self.filled_baseline(tracker)
+        objects[0]=detection(1,'empty',track_id=1)
+        for now in (.2,.25,.3,.35,.4):
+            tracker.update(objects,now)
+            self.assertEqual(tracker.slots[0].confirmed,'filled')
+            self.assertEqual(tracker.events,[])
+        tracker.update(objects,.45)
+        self.assertEqual(tracker.slots[0].confirmed,'empty')
+        self.assertEqual([e['slot_id'] for e in tracker.events],[1])
+
+    def test_full_after_five_false_empty_frames_creates_no_reversal(self):
+        tracker=self.tracker()
+        objects=self.filled_baseline(tracker)
+        empty=[detection(1,'empty',track_id=1),*objects[1:]]
+        for now in (.2,.25,.3,.35,.4): tracker.update(empty,now)
+        for now in (.45,.5,.55,.6): tracker.update(objects,now)
+        self.assertEqual(tracker.slots[0].confirmed,'filled')
+        self.assertEqual(tracker.events,[])
+
+    def test_independent_history_uses_six_frames_before_mapping(self):
+        tracker=self.tracker()
+        roi=np.float32([[0,0],[300,0],[300,300],[0,300]])
+        store=SlotTrackStateStore(tracker,roi)
+        for now in (0.,.05,.1,.15): store.observe([detection(1,'filled',track_id=1)],now,phase='unload')
+        for now in (.2,.25,.3,.35,.4): store.observe([detection(1,'empty',track_id=1)],now,phase='unload')
+        self.assertEqual(store.tracks[1]['state'].confirmed,'filled')
+        self.assertEqual(store.tracks[1]['events'],[])
+        store.observe([detection(1,'empty',track_id=1)],.45,phase='unload')
+        self.assertEqual(len(store.tracks[1]['events']),1)
+
+    def test_loading_and_initial_empty_keep_four_frame_threshold(self):
+        tracker=self.tracker()
+        self.assertEqual(tracker.visual_confirmation_frames('empty','unknown'),4)
+        self.assertEqual(tracker.visual_confirmation_frames('filled','empty'),4)
+        self.assertEqual(tracker.visual_confirmation_frames('empty','filled',phase='load'),4)
+        tracker.reset_group(3)
+        self.assertEqual(tracker.unload_empty_minimum_frames,6)
+        store=SlotTrackStateStore(tracker,np.float32([[0,0],[300,0],[300,300],[0,300]]))
+        for now in (0.,.05,.1,.15): store.observe([detection(1,'filled',track_id=1)],now,phase='load')
+        for now in (.2,.25,.3,.35): store.observe([detection(1,'empty',track_id=1)],now,phase='load')
+        self.assertEqual(store.tracks[1]['state'].confirmed,'empty')
+
+    def test_held_real_slot_cannot_acquire_new_unload_contact(self):
+        tracker=self.tracker()
+        objects=self.filled_baseline(tracker)
+        hand=dict(class_name='hand',confidence=.95,xyxy=[185,185,215,215])
+        for now in (.2,.25): tracker.update(objects[:3]+[hand],now)
+        self.assertEqual(tracker.slots[3].load_contact_count,0)
+        self.assertFalse(tracker.slots[3].load_contact_pending)
+        for now in (.3,.5,.8,1.): tracker.update(objects[:3],now)
+        self.assertEqual(tracker.slots[3].confirmed,'filled')
+        self.assertEqual(tracker.events,[])
+        # This also applies if provisional geometry incorrectly calls real S1 "S4".
+        tracker._hand_contact_index=lambda:0
+        self.assertFalse(tracker._is_hand_contact_slot(0))
+
+    def test_genuine_inferred_contact_survives_real_box_recovery(self):
+        tracker=self.tracker()
+        tracker.initialization['inferred_slot_ids']=[4]
+        tracker.slots[3].geometry_inferred=True
+        support=[detection(i,'filled',track_id=i) for i in (1,2,3)]
+        for now in (0.,.05,.1,.15): tracker.update(support,now)
+        hand=dict(class_name='hand',confidence=.95,xyxy=[185,185,215,215])
+        for now in (.2,.25): tracker.update(support+[hand],now)
+        self.assertTrue(tracker.slots[3].load_contact_pending)
+        # A real empty box now verifies the earned evidence; no new contact is needed.
+        for now in (.3,.35,.4,.45,.5,.55):
+            tracker.update(support+[detection(4,'empty',track_id=4)],now)
+        self.assertFalse(tracker.slots[3].geometry_inferred)
+        self.assertEqual(tracker.slots[3].confirmed,'empty')
+        self.assertTrue(any(e['action']=='unload' and e['slot_id']==4 for e in tracker.events))
+
+    def test_expired_prediction_contact_cannot_rearm_on_a_real_slot(self):
+        tracker=self.tracker()
+        slot=tracker.slots[3]
+        slot.confirmed='filled'
+        slot.load_contact_pending=True
+        slot.load_contact_can_infer=True
+        slot.load_contact_released_at=0.
+        tracker._advance_hand_contact(slot,2.,True,True,3,can_infer=True)
+        self.assertFalse(slot.load_contact_pending)
+        self.assertEqual(slot.load_contact_count,0)
+
+
+if __name__=='__main__':unittest.main()

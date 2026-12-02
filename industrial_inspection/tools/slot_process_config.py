@@ -81,6 +81,7 @@ REQUIRE_FIRST_UNLOAD_EVENT_FOR_G1 = True
 MATCH_DISTANCE_RATIO = .46    # 匹配门限=最近两槽间距×此比例；放宽以容纳空/满框中心偏移，必须小于0.5
 CONFIRM_SECONDS = 0.0          # 槽位空/满状态不再设置时间门槛，只按MIN_CONFIRM_FRAMES确认
 MIN_CONFIRM_FRAMES = 4
+UNLOAD_EMPTY_CONFIRM_FRAMES = 6  # 下料已有满槽基线时，连续6帧视觉判空才确认；不改变初始状态和上料门槛
 VISUAL_REVERSAL_REVIEW_SECONDS = .5  # 同槽短时间内确认空满往返时撤销这对视觉变化
 ENTRY_MOTION_REVERSAL_REVIEW_SECONDS = 1.2  # 仅正式编号前、有共同运动证据的视觉下料候选
 IDENTITY_LOST_SECONDS = 1.2   # 连续无匹配超时，锁定为unknown，避免下一组继承旧编号
@@ -88,7 +89,7 @@ CONFLICT_CONF_MARGIN = .15    # 同位置空/满分数差小于该值时，输�
 HAND_OVERLAP_RATIO = .2       # 手遮挡槽框达到此比例，或覆盖中心时，暂停该槽状态确认
 
 # 缺失槽手部接触补偿：只提供操作证据，由槽位状态机确认事件
-LOAD_HAND_CONTACT_ENABLED = True       # 上料接触仅用于正式编号时由三点推算出的槽，下料沿用S4补偿
+LOAD_HAND_CONTACT_ENABLED = True       # 上料限正式推算槽；下料限几何缺失槽，已有有效接触继续核验
 LOAD_HAND_TRAJECTORY_ENABLED = True    # 经过预测槽并伸向另一空槽时，等待真实满槽核验后回填动作时间
 # 接触门槛与MIN_CONFIRM_FRAMES的空满视觉确认门槛独立。
 # 有效接触须先通过手框置信度、接触位置及歧义判定；未累计满2帧前中断会清零重计。

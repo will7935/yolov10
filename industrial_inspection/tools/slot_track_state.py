@@ -27,7 +27,7 @@ class RoiEdgeTrack:
     first_change: tuple | None = None
     events: list = field(default_factory=list)
 
-    def observe(self, state, confidence, now, peers, outside, rules):
+    def observe(self, state, confidence, now, peers, outside, rules, *, phase=None):
         if state == 'unknown':
             self.miss(now)
             return
@@ -47,7 +47,7 @@ class RoiEdgeTrack:
             self.candidate_used_edge = outside
         baseline_peers = self.confirmed_peers
         event = self.state.observe(state, now, confidence, 'detected',
-                                   rules.confirm_seconds, rules.minimum_frames)
+                                   rules.confirm_seconds, rules.visual_confirmation_frames(state, previous, phase=phase))
         if event is not None:
             if self.confirmed_used_edge or self.candidate_used_edge:
                 self.events.append((event, baseline_peers, self.candidate_peers.copy(), self.first_change))
@@ -137,7 +137,8 @@ class InitialEdgeSlot:
         evidence.track_ids.add(track_id)
         evidence.center, evidence.peers, evidence.last_seen = center, peers, now
         evidence.state.observe(observation, now, state_confidence, 'detected',
-                               tracker.confirm_seconds, tracker.minimum_frames)
+                               tracker.confirm_seconds,
+                               tracker.visual_confirmation_frames(observation, evidence.state.confirmed))
         if observation == evidence.state.confirmed == 'filled':
             evidence.filled_at = now
         if evidence.frames < max(3, tracker.initialization_frames):
@@ -177,7 +178,7 @@ class SlotTrackStateStore:
     def __deepcopy__(self, memo):
         return self
 
-    def observe(self, objects, now, enabled=True, reentry_allowed=None):
+    def observe(self, objects, now, enabled=True, reentry_allowed=None, *, phase=None):
         hands = [o for o in objects if o['class_name'] == 'hand']
         candidates = self.rules._candidates(objects)
         self._observe_motion(candidates, now, enabled, hands)
@@ -235,7 +236,9 @@ class SlotTrackStateStore:
                 record['reliable_since'], record['reliable_count'] = None, 0
             state_confidence = state_observation(obj)[1] if state != 'unknown' else None
             event = record['state'].observe(state, now, state_confidence, reason,
-                                           self.rules.confirm_seconds, self.rules.minimum_frames,
+                                           self.rules.confirm_seconds, self.rules.visual_confirmation_frames(
+                                               state, record['state'].confirmed,
+                                               phase=record['owner'][0] if record['owner'] is not None else phase),
                                            visual_track_id=track_id)
             if event is not None:
                 motion = self.motion_evidence(track_id, now)
@@ -335,7 +338,7 @@ class SlotTrackStateStore:
                     history.confirmed_peers = prior_peers
             history.last_seen, history.center = now, center
             state, confidence, _ = state_observation(obj)
-            history.observe(state, confidence, now, support, outside, self.rules)
+            history.observe(state, confidence, now, support, outside, self.rules, phase=identity[0])
         for track_id, history in list(self._edge_tracks.items()):
             if now-history.last_seen > self.rules.lost_seconds:
                 del self._edge_tracks[track_id]
