@@ -465,6 +465,7 @@ class RoiGroupSequence:
                 and result["slot_numbering_status"] == "final" and tracker.last_time == now
                 and self._observations_enabled and not tracker.identity_lost
                 and tracker.initialization.get("perspective_load_numbering", {}).get("status") == "matched"):
+            self.load_numbering_calibration.lock_calibrated_mode(now)
             pose = tracker.initialization.get("numbering_reference_centers_xy")
             if pose is not None and valid_slot_geometry(pose):
                 self._g1_load_layout = np.asarray(pose, dtype=float).copy()

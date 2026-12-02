@@ -17,14 +17,24 @@ class SlotPerspectiveNumbering:
         self.rotation_degrees = float(config["unload_to_load_clockwise_degrees"])
         self.angle_tolerance = float(config.get("angle_tolerance_degrees", 25))
         self.maximum_error_ratio = float(config.get("maximum_error_ratio", .45))
+        same_pose = config.get("same_pose_mode", {})
+        self.same_pose_enabled = bool(same_pose.get("enabled", False))
+        self.same_pose_tolerance = float(same_pose.get("angle_tolerance_degrees", 10))
+        self.same_pose_maximum_error = float(same_pose.get("maximum_error_ratio", .1))
+        self.rotation_mode = None
+        self.rotation_mode_diagnostic = {"status": "waiting_for_measured_quartet"}
+        self._rotation_review = None
         if (self.image_size.shape != (2,) or self.calibration_size.shape != (2,)
                 or not np.isfinite([*self.image_size, *self.calibration_size]).all()
                 or min(*self.image_size, *self.calibration_size) <= 0
                 or self.homography.shape != (3, 3) or not np.isfinite(self.homography).all()
                 or abs(np.linalg.det(self.homography)) < 1e-12
                 or not np.isfinite([self.rotation_degrees, self.angle_tolerance,
-                                    self.maximum_error_ratio]).all()
-                or not 0 < self.angle_tolerance < 45 or not 0 < self.maximum_error_ratio < 1):
+                                    self.maximum_error_ratio, self.same_pose_tolerance,
+                                    self.same_pose_maximum_error]).all()
+                or not 0 < self.angle_tolerance < 45 or not 0 < self.maximum_error_ratio < 1
+                or not 0 < self.same_pose_tolerance <= 10
+                or not 0 < self.same_pose_maximum_error <= self.maximum_error_ratio):
             raise ValueError("Invalid slot perspective numbering calibration")
 
     @classmethod
@@ -67,8 +77,93 @@ class SlotPerspectiveNumbering:
             raise ValueError("Orbit prediction crosses the calibrated plane horizon")
         return homogeneous[:, :2]/homogeneous[:, 2:]*self.image_size/self.calibration_size
 
+    def _rotation_parameters(self, same_load_pose=False):
+        if not same_load_pose and self.rotation_mode == "same_pose":
+            return 0., self.same_pose_tolerance, self.same_pose_maximum_error
+        return (0. if same_load_pose else self.rotation_degrees,
+                self.angle_tolerance, self.maximum_error_ratio)
+
+    def lock_calibrated_mode(self, now):
+        """An existing two/three-point formal mapping commits the original mode."""
+        if self.rotation_mode is None:
+            self.rotation_mode = "calibrated"
+            self._rotation_review = None
+            self.rotation_mode_diagnostic = {"status": "locked", "mode": "calibrated",
+                "expected_clockwise_degrees": self.rotation_degrees, "locked_at": float(now),
+                "source": "validated_formal_numbering"}
+
+    def review_rotation_modes(self, reference, current, track_ids, now, *,
+                              stable_seconds, minimum_frames, stability_ratio):
+        """Only G1's admitted, unoccluded real quartet may select the extra mode."""
+        if not self.same_pose_enabled or self.rotation_mode is not None:
+            return dict(self.rotation_mode_diagnostic)
+        if current is None:
+            self._rotation_review = None
+            if self.rotation_mode_diagnostic.get("status") != "ambiguous":
+                self.rotation_mode_diagnostic = {"status": "waiting_for_measured_quartet"}
+            return dict(self.rotation_mode_diagnostic)
+        choices = []
+        for mode, expected, tolerance, maximum_error in (
+                ("calibrated", self.rotation_degrees, self.angle_tolerance, self.maximum_error_ratio),
+                ("same_pose", 0., self.same_pose_tolerance, self.same_pose_maximum_error)):
+            order, info = self._match(reference, current, expected=expected,
+                angle_tolerance=tolerance, maximum_error=maximum_error)
+            choices.append({**info, "mode": mode,
+                            "slot_track_ids": None if order is None else
+                                [int(track_ids[i]) for i in order]})
+        accepted = [item for item in choices if item["status"] == "matched"]
+        info = {"status": "no_compatible_mode", "candidates": choices}
+        if len(accepted) == 2:
+            if accepted[0]["slot_track_ids"] == accepted[1]["slot_track_ids"]:
+                accepted = accepted[:1]  # Preserve the original rule when roles agree.
+            else:
+                accepted.sort(key=lambda item: item["error_ratio"])
+                accepted = accepted[:1] if accepted[1]["error_ratio"]-accepted[0]["error_ratio"] >= .05 else []
+                info["status"] = "ambiguous"
+        if len(accepted) != 1:
+            self._rotation_review = None
+            self.rotation_mode_diagnostic = info
+            return dict(info)
+        chosen, points = accepted[0], np.asarray(current, dtype=float)
+        key = (chosen["mode"], tuple(chosen["slot_track_ids"]), tuple(track_ids))
+        spacing = float(np.min(np.linalg.norm(points[:, None]-points[None, :], axis=2)
+                               [np.triu_indices(4, 1)]))
+        review = self._rotation_review
+        if (review is None or review["key"] != key
+                or now-review["last_seen"] > max(.25, stable_seconds)
+                or np.max(np.linalg.norm(points-review["points"], axis=1)) > spacing*stability_ratio):
+            review = {"key": key, "points": points.copy(), "since": now, "frames": 0}
+        review.update(last_seen=now, frames=review["frames"]+1)
+        self._rotation_review = review
+        info.update(status="confirming", mode=chosen["mode"], stable_frames=review["frames"],
+                    stable_since=review["since"])
+        if review["frames"] >= max(2, minimum_frames) and now-review["since"]+1e-9 >= stable_seconds:
+            self.rotation_mode = chosen["mode"]
+            info.update(status="locked", locked_at=float(now), source="stable_measured_g1_quartet",
+                        expected_clockwise_degrees=(0. if self.rotation_mode == "same_pose" else self.rotation_degrees))
+            self._rotation_review = None
+        self.rotation_mode_diagnostic = info
+        return dict(info)
+
+    def _rotation_wait_reason(self):
+        if self.rotation_mode_diagnostic.get("status") == "ambiguous":
+            return "ambiguous_rotation_mode"
+        if (self.rotation_mode is None and self.rotation_mode_diagnostic.get("status") == "confirming"
+                and self.rotation_mode_diagnostic.get("mode") == "same_pose"):
+            return "confirming_rotation_mode"
+        return None
+
     def match(self, reference, current, *, inferred_indices=(), same_load_pose=False):
-        expected = 0. if same_load_pose else self.rotation_degrees
+        expected, tolerance, maximum_error = self._rotation_parameters(same_load_pose)
+        if not same_load_pose and (waiting := self._rotation_wait_reason()):
+            return None, {"status": waiting, "rotation_mode": dict(self.rotation_mode_diagnostic)}
+        order, info = self._match(reference, current, inferred_indices=inferred_indices,
+            same_load_pose=same_load_pose, expected=expected,
+            angle_tolerance=tolerance, maximum_error=maximum_error)
+        return order, dict(info, rotation_mode=dict(self.rotation_mode_diagnostic))
+
+    def _match(self, reference, current, *, expected, angle_tolerance, maximum_error,
+               inferred_indices=(), same_load_pose=False):
         diagnostic = {"status": "waiting_for_reference", "expected_clockwise_degrees": expected,
                       "reference": "g1_load" if same_load_pose else "same_group_unload"}
         if reference is None:
@@ -103,9 +198,9 @@ class SlotPerspectiveNumbering:
                 clockwise_degrees=angle, angle_error_degrees=angle_error, scale=scale,
                 error_ratio=error_ratio, measured_support=len(measured))))
         angle_error, order, diagnostic = min(alternatives, key=lambda item: item[0])
-        if angle_error > self.angle_tolerance:
+        if angle_error > angle_tolerance:
             return None, dict(diagnostic, status="rotation_mismatch")
-        if not .5 <= diagnostic["scale"] <= 2 or diagnostic["error_ratio"] > self.maximum_error_ratio:
+        if not .5 <= diagnostic["scale"] <= 2 or diagnostic["error_ratio"] > maximum_error:
             return None, dict(diagnostic, status="layout_mismatch")
         return order, dict(diagnostic, status="matched", point_indices_in_slot_order=order.tolist())
 
@@ -145,7 +240,7 @@ class SlotPerspectiveNumbering:
 
         info = {"status": "waiting_for_reference",
                 "reference": "g1_load" if same_load_pose else "same_group_unload",
-                "expected_clockwise_degrees": 0. if same_load_pose else self.rotation_degrees,
+                "expected_clockwise_degrees": self._rotation_parameters(same_load_pose)[0],
                 "measured_support": 3}
         if reference is None:
             return None, info
@@ -184,16 +279,19 @@ class SlotPerspectiveNumbering:
             error_ratio=match["error_ratio"], scale=match["scale"], selection=selection)
 
     def snapshot(self):
-        return {**self.config, "runtime_image_size": self.image_size.tolist()}
+        return {**self.config, "runtime_image_size": self.image_size.tolist(),
+                "rotation_mode": dict(self.rotation_mode_diagnostic)}
 
     def match_pair(self, reference, layout, direction, roi, *, same_load_pose=False):
         """Fit two measured centers; use the preview only to reject incompatible geometry."""
-        expected = 0. if same_load_pose else self.rotation_degrees
+        expected, tolerance, maximum_error = self._rotation_parameters(same_load_pose)
         info = {"status": "waiting_for_reference", "measured_support": 2,
                 "reference": "g1_load" if same_load_pose else "same_group_unload",
                 "expected_clockwise_degrees": expected}
         if reference is None:
             return None, info
+        if not same_load_pose and (waiting := self._rotation_wait_reason()):
+            return None, dict(info, status=waiting)
         try:
             source, current = self.project(reference), self.project(layout)
         except (ValueError, TypeError):
@@ -220,7 +318,7 @@ class SlotPerspectiveNumbering:
             measured = source[roles[:2]]
             angle, scale, _ = self.fit_rotation(measured, current[:2])
             error = abs((angle-expected+180) % 360-180)
-            if error > self.angle_tolerance:
+            if error > tolerance:
                 rejected["angle"] += 1
                 continue
             if not .5 <= scale <= 2:
@@ -243,7 +341,7 @@ class SlotPerspectiveNumbering:
                 continue
             preview_error = float(np.sqrt(np.mean(np.sum(
                 (projected[roles[2:]]-current[2:])**2, axis=1)))/(spacing*scale))
-            if preview_error > self.maximum_error_ratio:
+            if preview_error > maximum_error:
                 rejected["geometry"] += 1
                 continue
             accepted.append((tuple(int(i) for i in roles), dict(info,

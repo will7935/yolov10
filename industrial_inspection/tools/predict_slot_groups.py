@@ -103,8 +103,8 @@ REGRESSION_TEST_VIDEOS = (
      base.DEFAULT_SLOT_ROI_FILE),
     ("测试视频14", REGRESSION_DATASET_ROOT / "测试视频14" / "camera_B_20260924_085126.avi",
      base.DEFAULT_SLOT_ROI_FILE),
-    # ("测试视频15", REGRESSION_DATASET_ROOT / "测试视频15" / "camera_B_20260924_090636.avi",
-    #  base.DEFAULT_SLOT_ROI_FILE),
+    ("测试视频15", REGRESSION_DATASET_ROOT / "测试视频15" / "camera_B_20260924_090636.avi",
+     base.DEFAULT_SLOT_ROI_FILE),
 )
 REGRESSION_OUTPUT_ROOT = OUTPUT_ROOT / "regression_runs"
 REGRESSION_WRITE_VIDEO = False  # 回归默认只保存流程数据；--with-video可显式打开
@@ -1660,6 +1660,8 @@ def _run_prediction_once(args,*,on_frame=None,on_log=None,should_stop=None,roi_p
             phases.append("load")
         summary["group_process_reports"] = {phase:build_process_report(summary,phase) for phase in phases}
         summary["current_phase"] = sequence.tracker.phase
+        if sequence.load_numbering_calibration is not None:
+            summary["load_numbering_calibration"] = sequence.load_numbering_calibration.snapshot()
         if inspection is not None:
             inspection.update_fullness(sequence, timestamp if processed else 0.)
             summary['inspection'] = inspection.snapshot()

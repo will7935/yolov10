@@ -779,6 +779,27 @@ class SlotGroupTracker:
         order[reference_ring] = np.roll(current_ring, int(best))
         return order, scores[best]
 
+    def _review_g1_load_rotation(self, objects, now, enabled, roi_contour):
+        calibration = self._load_perspective_numbering
+        if (self.phase != 'load' or self.group_id != 1 or self.points is not None
+                or calibration is None or not calibration.same_pose_enabled):
+            return
+        candidates = self._candidates(objects)
+        hands = [obj for obj in objects if obj['class_name'] == 'hand']
+        real = [obj for obj in candidates if obj.get('track_id') is not None
+                and not obj['conflict'] and obj.get('detection_source') != 'local_crop'
+                and not self._occluded(obj, hands)
+                and (roi_contour is None or cv2.pointPolygonTest(roi_contour, tuple(obj['center']), False) >= 0)]
+        real.sort(key=lambda obj: obj['track_id'])
+        points = np.asarray([obj['center'] for obj in real])
+        eligible = (enabled and len(candidates) == len(real) == 4
+                    and len({obj['track_id'] for obj in real}) == 4 and valid_slot_geometry(points))
+        self.initialization['load_rotation_mode'] = calibration.review_rotation_modes(
+            self._load_numbering_reference, points if eligible else None,
+            [obj['track_id'] for obj in real] if eligible else (), now,
+            stable_seconds=self.geometry_initialization_seconds,
+            minimum_frames=self.initialization_frames, stability_ratio=self.initialization_stability_ratio)
+
     def _load_reference_order(self, points, *, inferred_indices=()):
         """Match physical slots using calibration when available, otherwise directed edges."""
         if self.phase != "load":
@@ -1166,19 +1187,21 @@ class SlotGroupTracker:
             return index
         return None
 
-    def _expire_entry_tracks(self, now):
+    def _expire_entry_tracks(self, now, *, excluded_track_ids=()):
         """失联临时点不能一直占用四槽名额；历史随保留轨迹一起映射。"""
         keep = [i for i, seen in enumerate(self._entry_seen_at)
                 if now-seen <= (self.initialization_history_seconds if i in self._initial_seen
                                 else min(self.lost_seconds, self.initialization_history_seconds))]
+        excluded = {i for i, tid in enumerate(self._entry_track_ids) if tid in excluded_track_ids}
+        keep = [i for i in keep if i not in excluded]
         # 下料时，三个真实槽位持续存在即可保留由几何推算的第四点。
         if self.phase == "unload" and self._entry_inferred_indices:
             observed_keep = [i for i in keep if i not in self._entry_inferred_indices]
             if len(observed_keep) >= 3:
-                keep = sorted(set(keep) | self._entry_inferred_indices)
+                keep = sorted((set(keep) | self._entry_inferred_indices)-excluded)
         # 已确认的四条真实轨迹也可在单槽短时遮挡时互相支持。
         required_seen = 3 if self._entry_inferred_indices else 4
-        if len(self._entry_points) == 4 and len(self._initial_seen) >= required_seen and len(keep) >= 3:
+        if not excluded and len(self._entry_points) == 4 and len(self._initial_seen) >= required_seen and len(keep) >= 3:
             return
         if len(keep) == len(self._entry_points):
             return
@@ -1328,13 +1351,30 @@ class SlotGroupTracker:
                 matches[int(row)] = int(col)
         return matches
 
+    def _review_unload_entry_candidates(self, candidates, contour):
+        """Recheck unnumbered candidates without changing any retained slot's identity."""
+        if self.phase != 'unload' or contour is None:
+            return candidates, set()
+        edge = 0. if self.track_store is None else self.track_store.edge_evidence_px
+        outside = lambda point: cv2.pointPolygonTest(contour, tuple(map(float, point)), True) < -edge
+        positions = {obj['track_id']: obj['center'] for obj in candidates
+                     if obj.get('track_id') is not None and obj.get('detection_source') != 'local_crop'}
+        rejected = {tid for tid, point in positions.items() if outside(point)}
+        for tid, point in zip(self._entry_track_ids, self._entry_points):
+            if tid is not None and outside(positions.get(tid, point)):
+                rejected.add(tid)
+        self.initialization['entry_position_review'] = dict(
+            excluded_track_ids=sorted(rejected), edge_evidence_px=edge)
+        return [obj for obj in candidates if obj.get('track_id') not in rejected], rejected
+
     def _update_incremental_entry(self, objects, now, enabled, roi_contour, *, load_support_resolver=None,
                                   entry_position_candidates=()):
         numbering_seconds = self.unload_entry_numbering_seconds if self.phase == "unload" else None
         self._predicted_indices.clear()
-        self._expire_entry_tracks(now)
-        self._predicted_indices.update(self._entry_inferred_indices)
         candidates = self._candidates(objects)
+        candidates, rejected = self._review_unload_entry_candidates(candidates, roi_contour)
+        self._expire_entry_tracks(now, excluded_track_ids=rejected)
+        self._predicted_indices.update(self._entry_inferred_indices)
         all_candidates = candidates
         hands = [o for o in objects if o["class_name"] == "hand"]
         quartet, waiting_for_quartet = self._review_load_entry_quartet(
@@ -2467,7 +2507,8 @@ class SlotGroupTracker:
         self.initialization.update(status="ready", reason="initialized", initialized_at=float(now),
             inferred_slot_ids=inferred_slot_ids, required_slot_count=3 if inferred_slot_ids else 4,
             numbering_reference_centers_xy=(None if numbering_points is None
-                                             else numbering_points.tolist()),
+                else np.asarray(numbering_points)[order].tolist() if reference_order is not None
+                else numbering_points.tolist()),
             geometry_seen_slot_ids=sorted(mapping[i+1] for i in self._initial_seen),
             geometry_seen_track_ids=[self.byte_track_ids[mapping[i+1]-1] for i in sorted(self._initial_seen)
                                      if self.byte_track_ids[mapping[i+1]-1] is not None],
@@ -2681,6 +2722,23 @@ class SlotGroupTracker:
         self._missing_load_contact_index = None
         if self.phase != "load":
             return
+        if (enabled and self._region_formal_numbering and not self.identity_lost
+                and 4 in self.initialization['inferred_slot_ids']
+                and self.slots[3].geometry_inferred and 3 not in matches
+                and self.transform_valid_this_frame
+                and set(self.transform_support_slot_ids) == {1, 2, 3}
+                and self.canonical_points is not None):
+            # Project the fixed formal pose, rather than repeatedly moving an
+            # already projected point. Display and contact share this position.
+            center = self.group_transform[:, :2] @ self.canonical_points[3] + self.group_transform[:, 2]
+            layout = self.points.copy()
+            layout[3] = center
+            if (np.isfinite(layout).all() and valid_slot_geometry(layout)
+                    and (roi_contour is None or cv2.pointPolygonTest(
+                        roi_contour, tuple(center), False) >= 0)):
+                self.points[3] = self.reference_points[3] = center
+                self._predicted_indices.add(3)
+                self._seed_formal_s4_detection_cache(now)
         inverse = cv2.invertAffineTransform(self.group_transform) if enabled else None
         for i, slot in enumerate(self.slots[:3]):
             slot.temporary_contact_box_xyxy = slot.temporary_contact_box_reason = None
@@ -3230,6 +3288,8 @@ class SlotGroupTracker:
                 or (self.three_point_preview is None and not preview_contact.evidence.pending))):
             self._entry_load_preview_contact = None
         self.three_point_preview = None
+        self._review_g1_load_rotation(objects if initialization_objects is None else initialization_objects,
+                                     now, observations_enabled, roi_contour)
         contact = self.two_point_hand_contact
         if contact is not None and self.points is None:
             contact.prepare(self, objects if initialization_objects is None else initialization_objects,

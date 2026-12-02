@@ -49,6 +49,11 @@
   "unload_to_load_clockwise_degrees": -31.826155829995148,
   "angle_tolerance_degrees": 25.0,
   "maximum_error_ratio": 0.45,
+  "same_pose_mode": {
+    "enabled": true,
+    "angle_tolerance_degrees": 10.0,
+    "maximum_error_ratio": 0.1
+  },
   "anchor": {
     "unload_frame": 509,
     "load_frame": 1685,
