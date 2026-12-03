@@ -1,4 +1,4 @@
-"""Reject five-frame empty bursts and contact inference on held real slots."""
+"""Confirm configured empty bursts and reject contact inference on held real slots."""
 import unittest
 import numpy as np
 from industrial_inspection.tools.slot_group_tracker import SlotGroupTracker
@@ -7,9 +7,9 @@ from industrial_inspection.tools.test_slot_group_tracker import CENTERS, detecti
 
 
 class UnloadEmptyAndContactTests(unittest.TestCase):
-    def tracker(self, phase='unload'):
+    def tracker(self, phase='unload', *, empty_frames=6):
         return SlotGroupTracker(CENTERS, phase=phase, group_id=2, confirm_seconds=0., minimum_frames=4,
-            unload_empty_minimum_frames=6, load_hand_contact_seconds=0.,
+            unload_empty_minimum_frames=empty_frames, load_hand_contact_seconds=0.,
             load_hand_contact_competing_slot_enabled=False)
 
     def filled_baseline(self, tracker):
@@ -38,6 +38,38 @@ class UnloadEmptyAndContactTests(unittest.TestCase):
         for now in (.45,.5,.55,.6): tracker.update(objects,now)
         self.assertEqual(tracker.slots[0].confirmed,'filled')
         self.assertEqual(tracker.events,[])
+
+    def test_eight_frame_threshold_rejects_six_frame_burst_and_retains_action_time(self):
+        tracker=self.tracker(empty_frames=8)
+        objects=self.filled_baseline(tracker)
+        empty=[detection(1,'empty',track_id=1),*objects[1:]]
+        for frame in range(6): tracker.update(empty,.2+frame*.05)
+        for frame in range(4): tracker.update(objects,.5+frame*.05)
+        self.assertEqual(tracker.slots[0].confirmed,'filled')
+        self.assertEqual(tracker.events,[])
+        for frame in range(7):
+            tracker.update(empty,.7+frame*.05)
+            self.assertEqual(tracker.events,[])
+        tracker.update(empty,1.05)
+        event,=tracker.events
+        self.assertEqual((event['slot_id'],event['action']),(1,'unload'))
+        self.assertAlmostEqual(event['time_upper'],.7)
+        self.assertAlmostEqual(event['confirmed_at'],1.05)
+
+    def test_eight_frames_also_apply_to_independent_tracks_before_mapping(self):
+        tracker=self.tracker(empty_frames=8)
+        self.assertEqual(tracker.visual_confirmation_frames('empty','unknown'),4)
+        self.assertEqual(tracker.visual_confirmation_frames('empty','filled',phase='load'),4)
+        tracker.reset_group(3)
+        self.assertEqual(tracker.unload_empty_minimum_frames,8)
+        roi=np.float32([[0,0],[300,0],[300,300],[0,300]])
+        store=SlotTrackStateStore(tracker,roi)
+        for now in (0.,.05,.1,.15): store.observe([detection(1,'filled',track_id=1)],now,phase='unload')
+        for frame in range(7):
+            store.observe([detection(1,'empty',track_id=1)],.2+frame*.05,phase='unload')
+            self.assertEqual(store.tracks[1]['events'],[])
+        store.observe([detection(1,'empty',track_id=1)],.55,phase='unload')
+        self.assertEqual(len(store.tracks[1]['events']),1)
 
     def test_independent_history_uses_six_frames_before_mapping(self):
         tracker=self.tracker()

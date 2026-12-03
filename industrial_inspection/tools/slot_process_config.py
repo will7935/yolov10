@@ -66,6 +66,7 @@ END_FRAME = None              # 不包含该帧；例如1800表示到1799帧，N
 INITIALIZATION_SECONDS = .1   # 候选四槽已分别可靠看见，至少三槽持续支持稳定几何后启用编号
 MIN_INITIALIZATION_FRAMES = 2 # 同时满足最少帧数；编号后不再按x重新排序
 INITIAL_GROUP_STABLE_SECONDS = .3  # G1正式建立S号前的独立几何稳定时间
+G1_LOAD_THREE_POINT_MAX_ERROR_RATIO = .15  # 仅限制G1上料三实槽编号；弱解继续候选取证
 INITIALIZATION_HISTORY_SECONDS = 5.0 # 基线及可靠临时轨迹有效期；未获多帧支持的点按IDENTITY_LOST_SECONDS清理
 THREE_POINT_GROUP_INITIALIZATION = True  # 三个真实槽位可推算缺失S4后建立组几何
 LOAD_ENTRY_QUARTET_REVIEW_SECONDS = .35  # 上料正式编号前，第四个真实框触发的复核窗口
@@ -81,7 +82,7 @@ REQUIRE_FIRST_UNLOAD_EVENT_FOR_G1 = True
 MATCH_DISTANCE_RATIO = .46    # 匹配门限=最近两槽间距×此比例；放宽以容纳空/满框中心偏移，必须小于0.5
 CONFIRM_SECONDS = 0.0          # 槽位空/满状态不再设置时间门槛，只按MIN_CONFIRM_FRAMES确认
 MIN_CONFIRM_FRAMES = 4
-UNLOAD_EMPTY_CONFIRM_FRAMES = 6  # 下料已有满槽基线时，连续6帧视觉判空才确认；不改变初始状态和上料门槛
+UNLOAD_EMPTY_CONFIRM_FRAMES = 8  # 下料已有满槽基线时，连续8帧视觉判空才确认；不改变初始状态和上料门槛
 VISUAL_REVERSAL_REVIEW_SECONDS = .5  # 同槽短时间内确认空满往返时撤销这对视觉变化
 ENTRY_MOTION_REVERSAL_REVIEW_SECONDS = 1.2  # 仅正式编号前、有共同运动证据的视觉下料候选
 IDENTITY_LOST_SECONDS = 1.2   # 连续无匹配超时，锁定为unknown，避免下一组继承旧编号

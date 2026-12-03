@@ -13,7 +13,7 @@ from industrial_inspection.tools.s4_hand_contact import (
     HandContactPolicy, box_overlap_ratio, centered_box, evaluate_s4_contact)
 from industrial_inspection.tools.slot_process_config import (
     LOAD_ENTRY_QUARTET_REVIEW_FRAMES, LOAD_ENTRY_QUARTET_REVIEW_SECONDS, LOAD_POST_CONTACT_CONFIRM_FRAMES,
-    ENTRY_MOTION_REVERSAL_REVIEW_SECONDS)
+    ENTRY_MOTION_REVERSAL_REVIEW_SECONDS, G1_LOAD_THREE_POINT_MAX_ERROR_RATIO)
 from industrial_inspection.tools.slot_hand_trajectory import LoadHandTrajectory
 from industrial_inspection.tools.slot_unload_state_review import state_observation
 
@@ -816,6 +816,11 @@ class SlotGroupTracker:
             reference = (self._g1_load_numbering_reference if subsequent else self._load_numbering_reference)
             order, diagnostic = self._load_perspective_numbering.match(reference, points,
                 inferred_indices=inferred_indices, same_load_pose=subsequent)
+            if not subsequent and diagnostic.get('measured_support') == 3:
+                diagnostic['maximum_error_ratio'] = G1_LOAD_THREE_POINT_MAX_ERROR_RATIO
+                if order is not None and diagnostic['error_ratio'] > G1_LOAD_THREE_POINT_MAX_ERROR_RATIO:
+                    order = None
+                    diagnostic['status'] = 'g1_three_point_layout_mismatch'
             if subsequent:
                 diagnostic["reference_inferred_slot_ids"] = list(self._g1_load_reference_inferred_slot_ids)
                 diagnostic["reference_measured_support"] = (0 if reference is None
