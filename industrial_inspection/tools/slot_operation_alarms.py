@@ -55,7 +55,11 @@ class SlotMotionAlarmReview:
         start, previous, prior_observations = history[0]
         consistent = {tid: center for tid, center in points.items()
                       if observations[tid] == prior_observations.get(tid)}
+        stable_pair = sum(np.linalg.norm(center-previous[tid]) <= max(2., 3.*scale)
+                          for tid, center in consistent.items()) >= 2
         if record['stationary']:
+            if record['motion_candidate'] is not None and now-record['motion_candidate'][0] > .35:
+                record['motion_candidate'] = None
             moving = self._moving_pair(previous, consistent, max(4., 6.*scale))
             if moving:
                 if record['motion_candidate'] is None:
@@ -68,7 +72,7 @@ class SlotMotionAlarmReview:
                     history.clear()
                     history.append((now, points, observations))
                     return
-            else:
+            elif stable_pair:
                 record['motion_candidate'] = None
         if not record['stationary']:
             common = set.intersection(*(set(p) for _, p, _ in history))
@@ -134,6 +138,28 @@ def group_operation_alarms(snapshot, events, numbering, now, *, close_reason=Non
     snapshot["alarm_order_result"] = result
     snapshot["alarm_ignored_motion_events"] = ignored_motion
     snapshot["order_alarm_paused_for_motion"] = bool(motion_review is not None and motion_review.paused)
+    # A reversal outside the operation window cannot erase a confirmed operation.
+    # Keep raw states/events for audit; only the reviewed completion view changes.
+    target = "empty" if phase == "unload" else "filled"
+    ignored_keys = {(e['slot_id'], e['action'], e.get('time_upper')) for e in ignored_motion}
+    ranges = (motion_review.groups.get((phase, group_id), {}).get('ranges', [])
+              if motion_review is not None else [])
+    for slot in snapshot['slots']:
+        slot.pop('reviewed_last_confirmed_state', None)
+        slot.pop('completion_review_reason', None)
+        history = [e for e in sort_events_by_time_upper(events) if e['slot_id'] == slot['slot_id']]
+        accepted = [e for e in effective_events if e['slot_id'] == slot['slot_id']]
+        if not history or not accepted:
+            continue
+        latest, baseline = history[-1], accepted[-1]
+        seen_at = slot.get('last_seen_at')
+        stationary_observation = (seen_at is not None and slot.get('last_confirmed_state') == latest.get('to')
+            and any(r['start'] <= seen_at and (r['end'] is None or seen_at <= r['end']) for r in ranges))
+        if ((latest['slot_id'], latest['action'], latest.get('time_upper')) in ignored_keys
+                and not latest.get('expected_action') and baseline.get('expected_action')
+                and baseline.get('to') == target and not stationary_observation):
+            slot['reviewed_last_confirmed_state'] = target
+            slot['completion_review_reason'] = 'motion_reversal_after_confirmed_operation'
     if (formal and result == "fail"
             and (close_reason is not None or not snapshot.get('hand_trajectory_review_pending'))
             and (motion_review is None or not motion_review.paused or close_reason == 'hatch_closed')
@@ -159,7 +185,8 @@ def group_operation_alarms(snapshot, events, numbering, now, *, close_reason=Non
         return alarms
 
     target = "empty" if phase == "unload" else "filled"
-    states = {slot["slot_id"]: slot["last_confirmed_state"] for slot in snapshot["slots"]} if formal else {}
+    states = {slot["slot_id"]: slot.get("reviewed_last_confirmed_state", slot["last_confirmed_state"])
+              for slot in snapshot["slots"]} if formal else {}
     missing = []
     details = []
     for slot_id in range(1, 5):

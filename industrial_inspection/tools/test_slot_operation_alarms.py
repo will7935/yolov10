@@ -32,6 +32,49 @@ def stationary_review():
 
 
 class EntryAlarmTests(unittest.TestCase):
+    def test_intermittent_moving_pair_confirms_motion_without_bridging_a_stop(self):
+        review = stationary_review()
+        for now, shift in ((32.9, 12), (33., None), (33.1, 25)):
+            sample = snapshot()
+            sample['slots'] = ([] if shift is None else [dict(slot_id=i+1, byte_track_id=i,
+                center_xy=[100+i*80+shift, 100], last_seen_at=now, observation='filled')
+                for i in range(3)])
+            review.observe_group(sample, now)
+        self.assertFalse(review.groups[('unload', 2)]['stationary'])
+        self.assertIsNotNone(review.groups[('unload', 2)]['ranges'][0]['end'])
+
+    def test_motion_reversal_keeps_confirmed_completion_without_mutating_raw_state(self):
+        s = snapshot()
+        s['slots'][2]['last_confirmed_state'] = 'filled'
+        events = [event(i, 'unload', 34.+j) for j, i in enumerate((3, 4, 2, 1))]
+        events.append(event(3, 'load', 40.))
+        review = stationary_review()
+        review.groups[('unload', 2)]['ranges'][0]['end'] = 39.
+        alarms = group_operation_alarms(s, events, {}, 41., close_reason='hatch_closed', motion_review=review)
+        self.assertEqual(alarms, [])
+        self.assertEqual(s['slots'][2]['last_confirmed_state'], 'filled')
+        self.assertEqual(s['slots'][2]['reviewed_last_confirmed_state'], 'empty')
+        s['slots'][2].update(last_seen_at=38.5, observation='filled')
+        alarms = group_operation_alarms(s, events, {}, 41., close_reason='hatch_closed', motion_review=review)
+        self.assertEqual(alarms[0]['type'], 'group_incomplete_alarm')
+        self.assertNotIn('reviewed_last_confirmed_state', s['slots'][2])
+
+    def test_motion_empty_without_confirmed_load_baseline_still_alarms(self):
+        s = snapshot()
+        s.update(phase='load', order_result='pending')
+        s['slots'][2]['last_confirmed_state'] = 'empty'
+        for slot in s['slots']:
+            if slot['slot_id'] != 3:
+                slot['last_confirmed_state'] = 'filled'
+        review = stationary_review()
+        review.groups[('load', 2)] = review.groups[('unload', 2)]
+        review.groups[('load', 2)]['ranges'][0]['end'] = 39.
+        events = [dict(event(i, 'load', 34.+j), expected_action=True) for j,i in enumerate((4,2,1))]
+        events.append(dict(event(3, 'unload', 40.), expected_action=False))
+        alarms = group_operation_alarms(s, events, {}, 41., close_reason='hatch_closed', motion_review=review)
+        self.assertEqual(alarms[0]['type'], 'group_incomplete_alarm')
+        self.assertNotIn('reviewed_last_confirmed_state', s['slots'][2])
+
     def test_video11_initial_reverse_is_baseline_without_changing_raw_events(self):
         s = snapshot()
         events = [event(3, 'load', 31.403, historical=True), event(3, 'unload', 34.689, historical=True)]

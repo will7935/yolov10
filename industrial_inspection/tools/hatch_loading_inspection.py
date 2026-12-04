@@ -157,8 +157,10 @@ def build_loading_fullness_report(sequence, *, started, finalized=False):
         snapshot = snapshots.get(group_id)
         formal = snapshot is not None and snapshot.get('slot_numbering_status') == 'final'
         slots = {s['slot_id']: s for s in snapshot['slots']} if formal else {}
-        filled = [i for i in range(1, 5) if slots.get(i, {}).get('last_confirmed_state') == 'filled']
-        empty = [i for i in range(1, 5) if slots.get(i, {}).get('last_confirmed_state') == 'empty']
+        states = {i: s.get('reviewed_last_confirmed_state', s.get('last_confirmed_state'))
+                  for i, s in slots.items()}
+        filled = [i for i in range(1, 5) if states.get(i) == 'filled']
+        empty = [i for i in range(1, 5) if states.get(i) == 'empty']
         unknown = [i for i in range(1, 5) if i not in filled and i not in empty]
         groups.append({'group_id': group_id, 'observed': snapshot is not None,
                        'slot_numbering_status': snapshot.get('slot_numbering_status') if snapshot else None,

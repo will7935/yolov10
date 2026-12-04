@@ -76,7 +76,7 @@ _TRIAL_UNLOAD_STABLE_SECONDS = .20
 # 每次完成主视频后，自动使用同一套模型、分组逻辑和项目默认 ROI 处理回归视频。
 # 回归结果写入 OUTPUT_ROOT/regression_runs；缺失文件只记录为跳过，不影响主视频。
 # 临时仅处理主视频可传 --no-regression-tests。
-REGRESSION_TESTS_ENABLED = False
+REGRESSION_TESTS_ENABLED = True
 REGRESSION_DATASET_ROOT = Path(r"I:\youyan\test_dataset")
 REGRESSION_TEST_VIDEOS = (
     ("测试视频1", REGRESSION_DATASET_ROOT / "测试视频1" / "camera_B_20260924_021033.avi",
@@ -109,6 +109,14 @@ REGRESSION_TEST_VIDEOS = (
      base.DEFAULT_SLOT_ROI_FILE),
     ("测试视频15", REGRESSION_DATASET_ROOT / "测试视频15" / "camera_B_20260924_090636.avi",
      base.DEFAULT_SLOT_ROI_FILE),
+    ("测试视频16", REGRESSION_DATASET_ROOT / "测试视频16" / "camera_B_20260924_101647.avi",
+     base.DEFAULT_SLOT_ROI_FILE),
+    ("测试视频17", REGRESSION_DATASET_ROOT / "测试视频17" / "camera_B_20260924_100132.avi",
+     base.DEFAULT_SLOT_ROI_FILE),
+    ("测试视频18", REGRESSION_DATASET_ROOT / "测试视频18" / "camera_B_20260924_152229.avi",
+     base.DEFAULT_SLOT_ROI_FILE),
+    # ("测试视频19", REGRESSION_DATASET_ROOT / "测试视频19" / "camera_B_20260924_110153.avi",
+    #  base.DEFAULT_SLOT_ROI_FILE),
 )
 REGRESSION_OUTPUT_ROOT = OUTPUT_ROOT / "regression_runs"
 REGRESSION_WRITE_VIDEO = False  # 回归默认只保存流程数据；--with-video可显式打开
@@ -421,7 +429,8 @@ def build_process_report(summary, phase=None):
         sequence = [] if snapshot is None else list(snapshot["confirmed_event_sequence"])
         slots = {} if snapshot is None else {s["slot_id"]: s for s in snapshot["slots"]}
         completed = ([None]*4 if snapshot is None else [int(slot_id in sequence
-            and slots.get(slot_id,{}).get("last_confirmed_state") == target) for slot_id in range(1,5)])
+            and slots.get(slot_id,{}).get("reviewed_last_confirmed_state",
+                slots.get(slot_id,{}).get("last_confirmed_state")) == target) for slot_id in range(1,5)])
         numbering = summary.get("display_slot_numbering", {}).get(str(group_id), {})
         number_map = {int(k): v for k, v in numbering.get("mapping", {}).items()}
         origin_key = (origin_phase, group_id)
