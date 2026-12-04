@@ -26,6 +26,7 @@ class RoiGroupSequence:
 
     def __init__(self, tracker, contour, *, enabled=True, buffer_px=40,
                  boundary_margin_px=4, exit_seconds=.3, exit_min_slots=3,
+                 completed_exit_margin_px=2, completed_exit_min_frames=2,
                  partial_exit_slots=2, minimum_motion_ratio=.5,
                  motion_pause_ratio=.18, entry_seconds=.5,
                  entry_stability_ratio=.12, entry_match_distance_px=40, exit_direction=None,
@@ -49,6 +50,10 @@ class RoiGroupSequence:
             raise ValueError("换组ROI必须为凸多边形像素坐标")
         if not 0 < boundary_margin_px < buffer_px or exit_seconds <= 0 or entry_seconds <= 0:
             raise ValueError("换组缓冲带必须大于边界容差；退出/进入确认时间须大于0")
+        if (not np.isfinite(completed_exit_margin_px) or completed_exit_margin_px <= 0
+                or not isinstance(completed_exit_min_frames, (int, np.integer))
+                or isinstance(completed_exit_min_frames, bool) or completed_exit_min_frames < 2):
+            raise ValueError("完成组补充退出距离须为正数，连续观测至少需要2帧")
         if not np.isfinite(edge_evidence_px) or edge_evidence_px < 0:
             raise ValueError("ROI边缘取证距离必须为非负有限像素值")
         if not np.isfinite(excluded_template_stability_px) or excluded_template_stability_px < 0:
@@ -67,6 +72,8 @@ class RoiGroupSequence:
             if not isinstance(frames, (int, np.integer)) or isinstance(frames, bool) or frames < 1:
                 raise ValueError("旧组未绑定轨迹的隔离出现帧数须为正整数")
         self.enabled, self.buffer_px, self.margin = enabled, buffer_px, boundary_margin_px
+        self.completed_exit_margin = float(completed_exit_margin_px)
+        self.completed_exit_min_frames = int(completed_exit_min_frames)
         self.auto_load_after_unload = bool(auto_load_after_unload)
         self.exit_seconds, self.exit_min_slots = exit_seconds, exit_min_slots
         self.partial_exit_slots, self.minimum_motion_ratio = partial_exit_slots, minimum_motion_ratio
@@ -117,6 +124,8 @@ class RoiGroupSequence:
         self.anchor_points = None
         self.anchor_spacing = None
         self.inside_seen = {}
+        self._inside_track_ids = {}
+        self._completed_exit_counts = {}
         self.crossed = {}
         self.visible_history = deque()
         self.center_history = deque()
@@ -1268,6 +1277,8 @@ class RoiGroupSequence:
         self.anchor_points = self.tracker.points.copy()
         self.anchor_spacing = self.tracker._spacing()
         self.inside_seen, self.crossed = {}, {}
+        self._inside_track_ids.clear()
+        self._completed_exit_counts.clear()
         self.visible_history.clear()
         self.center_history.clear()
         self.center_history.append((now,self.anchor.copy()))
@@ -1313,6 +1324,8 @@ class RoiGroupSequence:
 
     def _observe_motion(self, tracker, candidates, matches, now):
         """在状态确认前执行；单点配置按真实槽中心越界触发换组。"""
+        previous_counts = self._completed_exit_counts
+        self._completed_exit_counts = {}
         if not self.enabled:
             return True
         if self.anchor is None:
@@ -1338,17 +1351,39 @@ class RoiGroupSequence:
             self.center_history.append((now,center.copy()))
         while len(self.center_history) > 1 and now-self.center_history[0][0] > .5:
             self.center_history.popleft()
+        real_bound_count = sum(obj.get("track_id") is not None
+            and obj["track_id"] == tracker.byte_track_ids[i]
+            and obj.get("detection_source") != "local_crop" for i, obj in reliable.items())
+        target = "empty" if tracker.phase == "unload" else "filled"
+        completed = (self.exit_min_slots == 1 and self._observations_enabled
+                     and real_bound_count >= 2 and tracker._region_formal_numbering
+                     and {e["slot_id"] for e in tracker.events
+                         if e.get("action") == tracker.phase and e.get("expected_action", False)
+                         and e.get("to") == target} == {1, 2, 3, 4})
         # 每槽须真实看见过边界内、随后又真实看见边界外；预测点不能算越界。
         for i,obj in reliable.items():
             point = np.asarray(obj["center"])
             distance = self._distance(point)
             if distance >= self.margin:
                 self.inside_seen[i] = (now,point.copy())
+                self._inside_track_ids[i] = obj.get("track_id")
                 self.crossed.pop(i,None)
             elif distance <= -self.margin and i in self.inside_seen:
                 seen_at,old_point = self.inside_seen[i]
                 if now-seen_at <= tracker.lost_seconds:
                     self.crossed[i] = {"at": now,"delta": point-old_point}
+            elif (completed and distance <= -self.completed_exit_margin
+                    and i in self.inside_seen and obj.get("track_id") is not None
+                    and obj["track_id"] == self._inside_track_ids.get(i) == tracker.byte_track_ids[i]
+                    and obj.get("detection_source") != "local_crop"):
+                seen_at, old_point = self.inside_seen[i]
+                if now-seen_at <= tracker.lost_seconds:
+                    old_id, count = previous_counts.get(i, (None, 0))
+                    count = count+1 if old_id == obj["track_id"] else 1
+                    self._completed_exit_counts[i] = (obj["track_id"], count)
+                    if count >= self.completed_exit_min_frames:
+                        self.crossed[i] = {"at": now, "delta": point-old_point,
+                                           "completed_boundary": True}
         # 缺失只能保留已有越界证据；从未实际越界的漏检不会增加计数。
         self.crossed = {i:c for i,c in self.crossed.items() if now-c["at"] <= 4.0}
 
@@ -1363,7 +1398,9 @@ class RoiGroupSequence:
                 self.exit_since = now
                 self._group_events.append({"type": "group_exiting", "group_id": tracker.group_id,
                                            "phase": tracker.phase, "at": now,
-                                           "moving_slot_ids": [i+1 for i in sorted(self.crossed)]})
+                                           "moving_slot_ids": [i+1 for i in sorted(self.crossed)],
+                                           "completed_boundary_slot_ids": [i+1 for i in sorted(self.crossed)
+                                               if self.crossed[i].get("completed_boundary")]})
                 # 返回False会暂停这一帧的空满确认；退出确认时间到后由update关闭当前组。
                 return False
             if self.state == "exiting":

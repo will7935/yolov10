@@ -414,6 +414,92 @@ class GroupSequenceTests(unittest.TestCase):
         self.assertEqual((result['group_id'], result['group_status']),(2,'entering'))
         self.assertEqual(result['initialization']['eligible_slot_count'],0)
 
+    def completed_boundary_sequence(self, phase='load', completed=(1, 2, 3, 4)):
+        roi = np.array([[80, 80], [210, 80], [210, 210], [80, 210]], dtype=np.float32)
+        tracker = SlotGroupTracker(POINTS, phase=phase)
+        tracker.byte_track_ids = [101, 102, 103, 104]
+        tracker.events = [dict(slot_id=i, action=phase, expected_action=True,
+                               to='filled' if phase == 'load' else 'empty') for i in completed]
+        sequence = RoiGroupSequence(tracker, roi, exit_min_slots=1, partial_exit_slots=1)
+        sequence._hands = []
+        inside = dict(center=POINTS[0], xyxy=[90, 90, 110, 110], conflict=False, track_id=101)
+        sequence._observe_motion(tracker, [inside], {0: 0}, 0.)
+        outside = dict(inside, center=np.array([77.5, 100.]), xyxy=[67.5, 90, 87.5, 110])
+        return sequence, outside
+
+    def observe_boundary(self, sequence, obj, now, matches=None):
+        support = dict(center=POINTS[1], xyxy=[190, 90, 210, 110], conflict=False, track_id=102)
+        matches = {0: 0} if matches is None else matches
+        return sequence._observe_motion(sequence.tracker, [obj, support], {**matches, 1: 1}, now)
+
+    def test_completed_group_near_boundary_requires_two_real_frames_in_both_phases(self):
+        for phase in ('unload', 'load'):
+            with self.subTest(phase=phase):
+                sequence, outside = self.completed_boundary_sequence(phase)
+                self.assertTrue(self.observe_boundary(sequence, outside, .1))
+                self.assertEqual(sequence.crossed, {})
+                self.assertFalse(self.observe_boundary(sequence, outside, .2))
+                self.assertTrue(sequence.crossed[0]['completed_boundary'])
+                self.assertEqual(sequence._group_events[-1]['completed_boundary_slot_ids'], [1])
+
+    def test_initial_target_states_or_three_operations_cannot_use_near_boundary_exit(self):
+        for completed in ((), (1, 2, 3)):
+            with self.subTest(completed=completed):
+                sequence, outside = self.completed_boundary_sequence(completed=completed)
+                for slot in sequence.tracker.slots:
+                    slot.confirmed = 'filled'
+                for now in (.1, .2, .3):
+                    self.assertTrue(self.observe_boundary(sequence, outside, now))
+                self.assertEqual(sequence.crossed, {})
+
+    def test_near_boundary_exit_does_not_accumulate_across_unreliable_frames(self):
+        for interruption in ('missing', 'hand', 'conflict', 'inside_band', 'local_crop', 'disabled'):
+            with self.subTest(interruption=interruption):
+                sequence, outside = self.completed_boundary_sequence()
+                self.observe_boundary(sequence, outside, .1)
+                interrupted = dict(outside)
+                matches = {0: 0}
+                if interruption == 'missing':
+                    matches = {}
+                elif interruption == 'hand':
+                    sequence._hands = [dict(xyxy=[65, 85, 90, 115])]
+                elif interruption == 'conflict':
+                    interrupted['conflict'] = True
+                elif interruption == 'inside_band':
+                    interrupted['center'] = np.array([79., 100.])
+                elif interruption == 'local_crop':
+                    interrupted['detection_source'] = 'local_crop'
+                else:
+                    sequence._observations_enabled = False
+                self.assertTrue(self.observe_boundary(sequence, interrupted, .2, matches))
+                sequence._hands = []
+                sequence._observations_enabled = True
+                self.assertTrue(self.observe_boundary(sequence, outside, .3))
+                self.assertFalse(self.observe_boundary(sequence, outside, .4))
+
+    def test_near_boundary_exit_requires_same_bound_id_and_recent_inside_evidence(self):
+        for invalid in ('changed_id', 'untracked', 'expired'):
+            with self.subTest(invalid=invalid):
+                sequence, outside = self.completed_boundary_sequence()
+                if invalid == 'changed_id':
+                    outside['track_id'] = 201
+                    sequence.tracker.byte_track_ids[0] = 201
+                elif invalid == 'untracked':
+                    outside['track_id'] = None
+                    sequence.tracker.byte_track_ids[0] = None
+                start = 1.3 if invalid == 'expired' else .1
+                for now in (start, start+.1):
+                    self.assertTrue(self.observe_boundary(sequence, outside, now))
+                self.assertEqual(sequence.crossed, {})
+
+    def test_near_boundary_exit_requires_another_reliable_bound_real_slot(self):
+        sequence, outside = self.completed_boundary_sequence()
+        for now in (.1, .2, .3):
+            self.assertTrue(sequence._observe_motion(sequence.tracker, [outside], {0: 0}, now))
+        self.assertEqual(sequence.crossed, {})
+        self.assertTrue(self.observe_boundary(sequence, outside, .4))
+        self.assertFalse(self.observe_boundary(sequence, outside, .5))
+
     def test_single_exit_tracks_new_point_and_full_state_before_four_slots_appear(self):
         roi=np.array([[80,80],[410,80],[410,310],[80,310]],dtype=np.float32)
         s=self.make(roi=roi,exit_min_slots=1,partial_exit_slots=1)

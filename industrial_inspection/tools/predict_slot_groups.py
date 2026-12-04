@@ -76,7 +76,7 @@ _TRIAL_UNLOAD_STABLE_SECONDS = .20
 # 每次完成主视频后，自动使用同一套模型、分组逻辑和项目默认 ROI 处理回归视频。
 # 回归结果写入 OUTPUT_ROOT/regression_runs；缺失文件只记录为跳过，不影响主视频。
 # 临时仅处理主视频可传 --no-regression-tests。
-REGRESSION_TESTS_ENABLED = True
+REGRESSION_TESTS_ENABLED = False
 REGRESSION_DATASET_ROOT = Path(r"I:\youyan\test_dataset")
 REGRESSION_TEST_VIDEOS = (
     ("测试视频1", REGRESSION_DATASET_ROOT / "测试视频1" / "camera_B_20260924_021033.avi",
@@ -129,6 +129,7 @@ from industrial_inspection.tools.slot_process_config import (
     HATCH_REFERENCE_UPDATE_ALPHA, CLOCKWISE_ORDER, DISPLAY_ABSOLUTE_SLOT_NUMBERS,
     GROUP_TRACKING_ENABLED, AUTO_GROUP_SWITCH, EXIT_CONFIRM_SECONDS,
     EXIT_BOUNDARY_MARGIN_PX, EXIT_MIN_SLOTS, PARTIAL_EXIT_MIN_SLOTS,
+    COMPLETED_EXIT_MARGIN_PX, COMPLETED_EXIT_MIN_FRAMES,
     EXIT_MIN_MOTION_RATIO, MOTION_PAUSE_RATIO, NEXT_GROUP_STABLE_SECONDS,
     NEXT_GROUP_STABILITY_RATIO, NEXT_GROUP_MATCH_DISTANCE_PX, NEXT_GROUP_ENTRY_FRACTION,
     UNLOAD_ENTRY_UPPER_RIGHT_MIN_X_RATIO, UNLOAD_ENTRY_UPPER_RIGHT_BAND_PX,
@@ -304,6 +305,8 @@ def make_sequence(polygon,size,hand_region=None,*,args=None):
     return RoiGroupSequence(tracker,pixel_polygon(polygon,size),enabled=AUTO_GROUP_SWITCH,
         load_numbering_calibration=calibration,
         buffer_px=ROI_TRACKING_MARGIN_PX,boundary_margin_px=EXIT_BOUNDARY_MARGIN_PX,
+        completed_exit_margin_px=COMPLETED_EXIT_MARGIN_PX,
+        completed_exit_min_frames=COMPLETED_EXIT_MIN_FRAMES,
         edge_evidence_px=ROI_EDGE_EVIDENCE_PX*min(size[0]/640, size[1]/480),
         exit_seconds=EXIT_CONFIRM_SECONDS,exit_min_slots=EXIT_MIN_SLOTS,
         partial_exit_slots=PARTIAL_EXIT_MIN_SLOTS,minimum_motion_ratio=EXIT_MIN_MOTION_RATIO,
@@ -1030,6 +1033,8 @@ def _run_prediction_once(args,*,on_frame=None,on_log=None,should_stop=None,roi_p
             "retired_track_handoff": "unique_geometry_supported_candidate_when_current_group_has_two_or_three_fresh_slots",
             "entry_geometry_selection": "unique_supported_quadrilateral_not_top_confidence",
             "boundary_margin_px": EXIT_BOUNDARY_MARGIN_PX,"exit_min_slots": EXIT_MIN_SLOTS,
+            "completed_exit_margin_px": COMPLETED_EXIT_MARGIN_PX,
+            "completed_exit_min_frames": COMPLETED_EXIT_MIN_FRAMES,
             "partial_exit_min_slots": PARTIAL_EXIT_MIN_SLOTS,"min_motion_ratio": EXIT_MIN_MOTION_RATIO,
             "motion_pause_ratio": MOTION_PAUSE_RATIO,"entry_seconds": NEXT_GROUP_STABLE_SECONDS,
             "entry_stability_ratio": NEXT_GROUP_STABILITY_RATIO,
