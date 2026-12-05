@@ -142,7 +142,7 @@ class _ContactPose:
 class TwoPointHandContact:
     """Own temporary predictions separately from real slot identity and state."""
 
-    def __init__(self, multiplier, upper_roi_edges, roi, *, hold_seconds=.8, upper_slot_three=False,
+    def __init__(self, multiplier, upper_roi_edges, roi, *, hold_seconds=.8, calibrated_orbit=False,
                  orbit_degrees=None):
         if not np.isfinite(multiplier) or multiplier < 0:
             raise ValueError("TWO_POINT_EXTENSION_MULTIPLIER 必须是非负有限数")
@@ -151,7 +151,7 @@ class TwoPointHandContact:
         self.multiplier = float(multiplier)
         self.hold_seconds = float(hold_seconds)
         self.roi = roi
-        self.upper_slot_three = bool(upper_slot_three)
+        self.calibrated_orbit = bool(calibrated_orbit)
         if orbit_degrees is not None and (not np.isfinite(orbit_degrees) or not 0 < abs(orbit_degrees) <= 360):
             raise ValueError("Orbit angle must be finite and within (0, 360] degrees")
         self.orbit_degrees = orbit_degrees
@@ -188,10 +188,17 @@ class TwoPointHandContact:
     def uses_orbit(self, tracker):
         # Later groups use the established G1 loading template: their unloading
         # samples need not have the same stopped pose as the first group.
-        if self.orbit_degrees is None or tracker.phase != "load" or tracker.group_id != 1:
+        if (self.orbit_degrees is None and not self.calibrated_orbit) or tracker.phase != "load" or tracker.group_id != 1:
+            return False
+        if self.calibrated_orbit and (tracker._load_perspective_numbering is None
+                or tracker._orbit_unload_reference is None or tracker.machine_center is None):
             return False
         if tracker.points is not None and tracker._region_formal_numbering:
-            return tracker.initialization.get("two_point_numbering", {}).get("reference") == "unload_orbit_rotation"
+            # A provisional orbit attempt leaves diagnostic data even when a
+            # later three/four-point layout supplies the actual formal numbering.
+            return (tracker.initialization.get("reason") == "stable_two_point_template_numbering"
+                    and tracker.initialization.get("two_point_numbering", {}).get("reference")
+                    == "unload_orbit_rotation")
         return True
 
     def prepare(self, tracker, objects, now, enabled):
@@ -239,7 +246,8 @@ class TwoPointHandContact:
             if not self.pending:
                 self.reset(now, keep_released_loads=True)
                 return
-        bound_pair = (tracker.byte_track_ids[0], tracker.byte_track_ids[2]) if orbit and formal else ()
+        bound_pair = (tuple(tracker.byte_track_ids[i] for i in self.reference_roles[:2])
+                      if orbit and formal and self.reference_roles is not None else ())
         if bound_pair and all(track_id is not None and track_id in usable for track_id in bound_pair):
             pair = tuple(sorted(bound_pair))
         elif len(candidates) == len(usable) == 2 and (self.pair is None or not self.pending):
@@ -330,43 +338,68 @@ class TwoPointHandContact:
         if (tracker._load_perspective_numbering is None or tracker._orbit_unload_reference is None
                 or tracker.machine_center is None):
             return None
-        predicted = tracker._load_perspective_numbering.rotate_about_machine(
-            tracker._orbit_unload_reference, tracker.machine_center, self.orbit_degrees)
+        calibration = tracker._load_perspective_numbering
+        if self.calibrated_orbit and (waiting := calibration._rotation_wait_reason()):
+            self.numbering_diagnostic = dict(info, status=waiting)
+            return None
+        reference = tracker._orbit_unload_reference
         observed = np.asarray([obj['center'] for obj in support])
         if formal:
             if not all(obj['track_id'] in tracker.byte_track_ids for obj in support):
                 return None
-            anchors = tuple(tracker.byte_track_ids.index(obj['track_id']) for obj in support)
+            choices = [tuple(tracker.byte_track_ids.index(obj['track_id']) for obj in support)]
         else:
-            upper = int(np.argmin(observed[:, 1]))
-            anchors = (2, 0) if upper == 0 else (0, 2)
-        spacing = np.min(np.linalg.norm(predicted[:, None]-predicted[None, :], axis=2)[np.triu_indices(4, 1)])
-        gate = min(40., spacing*tracker.match_distance_ratio)
-        errors = np.linalg.norm(observed-predicted[list(anchors)], axis=1)
-        # The explicit S3/S1 rule supplies identity even when the calibrated
-        # projection is biased. Once numbered, stop contact inference if the
-        # real anchors move away from that initial loading pose.
-        explicit = self.upper_slot_three and tracker.group_id == 1
-        pose_errors = (np.linalg.norm(observed-tracker.reference_points[list(anchors)], axis=1)
-                       if formal else errors)
-        if set(anchors) != {0, 2} or (pose_errors.max() > gate and (formal or not explicit)):
-            self.numbering_diagnostic = dict(info, status="orbit_anchor_mismatch",
-                anchor_errors_px=errors.tolist(), pose_errors_px=pose_errors.tolist(),
-                maximum_anchor_error_px=float(gate))
+            choices = [(i, j) for i in range(4) for j in range(4) if i != j]
+        source, current = calibration.project(reference), calibration.project(observed)
+        pivot, = calibration.project([tracker.machine_center])
+        plane_spacing = np.min(np.linalg.norm(source[:, None]-source[None, :], axis=2)[np.triu_indices(4, 1)])
+        expected, tolerance, maximum_error = calibration._rotation_parameters()
+        accepted = []
+        for anchors in choices:
+            degrees = self.orbit_degrees
+            if self.calibrated_orbit:
+                x, y = source[list(anchors)]-pivot, current-pivot
+                # Each measured slot supplies one angular observation. Normalize
+                # radius so the farther slot cannot dominate a noisy two-point fit.
+                radii_x, radii_y = np.linalg.norm(x, axis=1), np.linalg.norm(y, axis=1)
+                if min(*radii_x, *radii_y) <= 1e-9:
+                    continue
+                x, y = x/radii_x[:, None], y/radii_y[:, None]
+                degrees = float(np.degrees(np.arctan2(
+                    np.sum(x[:, 0]*y[:, 1]-x[:, 1]*y[:, 0]), np.sum(x*y))))
+                if abs((degrees-expected+180) % 360-180) > tolerance:
+                    continue
+            predicted = calibration.rotate_about_machine(reference, tracker.machine_center, degrees)
+            errors = np.linalg.norm(observed-predicted[list(anchors)], axis=1)
+            plane_errors = np.linalg.norm(current-calibration.project(predicted[list(anchors)]), axis=1)
+            if self.calibrated_orbit and plane_errors.max() > plane_spacing*maximum_error:
+                continue
+            spacing = np.min(np.linalg.norm(predicted[:, None]-predicted[None, :], axis=2)[np.triu_indices(4, 1)])
+            gate = float(tracker._point_tracking_gate or min(40., spacing*tracker.match_distance_ratio))
+            pose_errors = (np.linalg.norm(observed-tracker.reference_points[list(anchors)], axis=1)
+                           if formal else errors)
+            if pose_errors.max() > gate:
+                continue
+            missing = sorted(set(range(4))-set(anchors), key=lambda i: predicted[i, 1])
+            roles = (*anchors, *missing)
+            layout = np.vstack((observed, predicted[missing]))
+            if (slot_layout_error(layout) is None
+                    or any(cv2.pointPolygonTest(self.roi, tuple(point), False) < 0 for point in layout[2:])
+                    or _clockwise_roles(tracker, layout, anchors[0]) != roles):
+                continue
+            accepted.append((roles, layout, spacing, degrees, errors, pose_errors, gate, predicted))
+        if len(accepted) != 1:
+            self.numbering_diagnostic = dict(info, status="ambiguous_orbit_mapping" if accepted else "orbit_anchor_mismatch",
+                                             candidate_count=len(accepted))
             return None
-        missing = sorted(set(range(4))-set(anchors), key=lambda i: predicted[i, 1])
-        roles = (*anchors, *missing)
-        layout = np.vstack((observed, predicted[missing]))
-        if (slot_layout_error(layout) is None
-                or any(cv2.pointPolygonTest(self.roi, tuple(point), False) < 0 for point in layout[2:])
-                or _clockwise_roles(tracker, layout, anchors[0]) != roles):
-            self.numbering_diagnostic = dict(info, status="orbit_geometry_mismatch")
-            return None
+        roles, layout, spacing, degrees, errors, pose_errors, gate, predicted = accepted[0]
+        self.orbit_degrees = degrees
         self.orbit_roles = roles
-        self.numbering_diagnostic = dict(info, status="matched", candidate_count=1,
+        self.numbering_diagnostic = dict(info, status="matched", candidate_count=1, clockwise_degrees=degrees,
+            angle_policy="measured_pair_with_calibration" if self.calibrated_orbit else "configured_geometry",
             anchor_errors_px=errors.tolist(), pose_errors_px=pose_errors.tolist(),
-            maximum_pose_error_px=float(gate), pose_error_gate_applied=formal or not explicit,
-            anchor_identity="configured_upper_s3_lower_s1" if explicit else "orbit_reference",
+            maximum_pose_error_px=float(gate), pose_error_gate_applied=True,
+            anchor_identity="unique_orbit_geometry",
             reference_centers_xy=np.asarray(tracker._orbit_unload_reference).tolist(),
             machine_center_xy=np.asarray(tracker.machine_center).tolist(),
             slot_ids_in_preview_order=[i+1 for i in roles], predicted_centers_xy=predicted.tolist())
@@ -379,20 +412,6 @@ class TwoPointHandContact:
 
     def _load_reference_roles(self, tracker, support, layout, *, formal):
         if not formal:
-            if self.upper_slot_three and tracker.phase == "load" and tracker.group_id == 1:
-                upper = int(np.argmin(layout[:2, 1]))
-                lower = 1-upper
-                roles = _clockwise_roles(tracker, layout, 2 if upper == 0 else 0)
-                valid = (abs(layout[0, 1]-layout[1, 1]) >= 2.
-                         and roles[upper] == 2 and roles[lower] == 0
-                         and set(roles[2:]) == {1, 3})
-                self.numbering_diagnostic = {
-                    "status": "matched" if valid else "explicit_anchor_geometry_mismatch",
-                    "reference": "configured_upper_s3_lower_s1", "measured_support": 2,
-                    "candidate_count": int(valid), "upper_anchor_track_id": support[upper]["track_id"],
-                    "lower_anchor_track_id": support[lower]["track_id"],
-                    "slot_ids_in_preview_order": [i+1 for i in roles] if valid else None}
-                return roles if valid else None
             if tracker._load_perspective_numbering is not None:
                 subsequent = tracker.group_id != 1
                 reference = (tracker._g1_load_numbering_reference if subsequent

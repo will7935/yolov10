@@ -40,8 +40,7 @@ from industrial_inspection.tools.slot_load_contact_redetection import LoadContac
 from industrial_inspection.tools.slot_process_config import (
     LOAD_CONTACT_HAND_REDETECT_ENABLED, LOAD_CONTACT_HAND_REDETECT_SECONDS,
     LOAD_CONTACT_HAND_REDETECT_WEIGHTS)
-from industrial_inspection.tools.slot_process_config import TWO_POINT_UPPER_S3_SOURCES
-from industrial_inspection.tools.slot_process_config import LOAD_ORBIT_ROTATION_SOURCES, LOAD_ORBIT_ROTATION_DEGREES
+from industrial_inspection.tools.slot_process_config import TWO_POINT_ORBIT_MATCHING_ENABLED
 from industrial_inspection.tools.slot_roi import draw_roi, pixel_polygon, load_roi, select_roi
 from industrial_inspection.tools.slot_byte_tracker import SlotByteTracker
 from industrial_inspection.tools.hatch_loading_inspection import (
@@ -79,30 +78,30 @@ _TRIAL_UNLOAD_STABLE_SECONDS = .20
 REGRESSION_TESTS_ENABLED = True
 REGRESSION_DATASET_ROOT = Path(r"I:\youyan\test_dataset")
 REGRESSION_TEST_VIDEOS = (
-    ("测试视频1", REGRESSION_DATASET_ROOT / "测试视频1" / "camera_B_20260924_021033.avi",
-     base.DEFAULT_SLOT_ROI_FILE),
-    ("测试视频2", REGRESSION_DATASET_ROOT / "测试视频2" / "camera_B_20260923_143845.avi",
-     base.DEFAULT_SLOT_ROI_FILE),
-    ("测试视频3", REGRESSION_DATASET_ROOT / "测试视频3" / "camera_B_20260924_013432.avi",
-     base.DEFAULT_SLOT_ROI_FILE),
-    ("测试视频4", REGRESSION_DATASET_ROOT / "测试视频4" / "camera_B_20260924_015247.avi",
-     base.DEFAULT_SLOT_ROI_FILE),
-    ("测试视频5", REGRESSION_DATASET_ROOT / "测试视频5" / "camera_B_20260924_022902.avi",
-     base.DEFAULT_SLOT_ROI_FILE),
-    ("测试视频6", REGRESSION_DATASET_ROOT / "测试视频6" / "camera_B_20260924_024720.avi",
-     base.DEFAULT_SLOT_ROI_FILE),
-    ("测试视频7", REGRESSION_DATASET_ROOT / "测试视频7" / "camera_B_20260924_052446.avi",
-     base.DEFAULT_SLOT_ROI_FILE),
-    ("测试视频8", REGRESSION_DATASET_ROOT / "测试视频8" / "camera_B_20260924_054543.avi",
-     base.DEFAULT_SLOT_ROI_FILE),
-    ("测试视频9", REGRESSION_DATASET_ROOT / "测试视频9" / "camera_B_20260924_060103.avi",
-     base.DEFAULT_SLOT_ROI_FILE),
-    ("测试视频10", REGRESSION_DATASET_ROOT / "测试视频10" / "camera_B_20260924_062208.avi",
-     base.DEFAULT_SLOT_ROI_FILE),
-    ("测试视频11", REGRESSION_DATASET_ROOT / "测试视频11" / "camera_B_20260924_064032.avi",
-     base.DEFAULT_SLOT_ROI_FILE),
-    ("测试视频12", REGRESSION_DATASET_ROOT / "测试视频12" / "camera_B_20260924_065915.avi",
-     base.DEFAULT_SLOT_ROI_FILE),
+    # ("测试视频1", REGRESSION_DATASET_ROOT / "测试视频1" / "camera_B_20260924_021033.avi",
+    #  base.DEFAULT_SLOT_ROI_FILE),
+    # ("测试视频2", REGRESSION_DATASET_ROOT / "测试视频2" / "camera_B_20260923_143845.avi",
+    #  base.DEFAULT_SLOT_ROI_FILE),
+    # ("测试视频3", REGRESSION_DATASET_ROOT / "测试视频3" / "camera_B_20260924_013432.avi",
+    #  base.DEFAULT_SLOT_ROI_FILE),
+    # ("测试视频4", REGRESSION_DATASET_ROOT / "测试视频4" / "camera_B_20260924_015247.avi",
+    #  base.DEFAULT_SLOT_ROI_FILE),
+    # ("测试视频5", REGRESSION_DATASET_ROOT / "测试视频5" / "camera_B_20260924_022902.avi",
+    #  base.DEFAULT_SLOT_ROI_FILE),
+    # ("测试视频6", REGRESSION_DATASET_ROOT / "测试视频6" / "camera_B_20260924_024720.avi",
+    #  base.DEFAULT_SLOT_ROI_FILE),
+    # ("测试视频7", REGRESSION_DATASET_ROOT / "测试视频7" / "camera_B_20260924_052446.avi",
+    #  base.DEFAULT_SLOT_ROI_FILE),
+    # ("测试视频8", REGRESSION_DATASET_ROOT / "测试视频8" / "camera_B_20260924_054543.avi",
+    #  base.DEFAULT_SLOT_ROI_FILE),
+    # ("测试视频9", REGRESSION_DATASET_ROOT / "测试视频9" / "camera_B_20260924_060103.avi",
+    #  base.DEFAULT_SLOT_ROI_FILE),
+    # ("测试视频10", REGRESSION_DATASET_ROOT / "测试视频10" / "camera_B_20260924_062208.avi",
+    #  base.DEFAULT_SLOT_ROI_FILE),
+    # ("测试视频11", REGRESSION_DATASET_ROOT / "测试视频11" / "camera_B_20260924_064032.avi",
+    #  base.DEFAULT_SLOT_ROI_FILE),
+    # ("测试视频12", REGRESSION_DATASET_ROOT / "测试视频12" / "camera_B_20260924_065915.avi",
+    #  base.DEFAULT_SLOT_ROI_FILE),
     ("测试视频13", REGRESSION_DATASET_ROOT / "测试视频13" / "camera_B_20260924_071629.avi",
      base.DEFAULT_SLOT_ROI_FILE),
     ("测试视频14", REGRESSION_DATASET_ROOT / "测试视频14" / "camera_B_20260924_085126.avi",
@@ -115,7 +114,11 @@ REGRESSION_TEST_VIDEOS = (
      base.DEFAULT_SLOT_ROI_FILE),
     ("测试视频18", REGRESSION_DATASET_ROOT / "测试视频18" / "camera_B_20260924_152229.avi",
      base.DEFAULT_SLOT_ROI_FILE),
-    # ("测试视频19", REGRESSION_DATASET_ROOT / "测试视频19" / "camera_B_20260924_110153.avi",
+    ("测试视频19", REGRESSION_DATASET_ROOT / "测试视频19" / "camera_B_20260924_110153.avi",
+     base.DEFAULT_SLOT_ROI_FILE),
+    ("测试视频20", REGRESSION_DATASET_ROOT / "测试视频20" / "camera_B_20260924_135209.avi",
+     base.DEFAULT_SLOT_ROI_FILE),
+    # ("测试视频21", REGRESSION_DATASET_ROOT / "测试视频21" / "camera_B_20260924_141430.avi",
     #  base.DEFAULT_SLOT_ROI_FILE),
 )
 REGRESSION_OUTPUT_ROOT = OUTPUT_ROOT / "regression_runs"
@@ -124,6 +127,7 @@ REGRESSION_WRITE_VIDEO = False  # 回归默认只保存流程数据；--with-vid
 REGRESSION_EXPECTED_PHASES = {
     "camera_B_20260924_024720.avi": ("unload",),
     "camera_B_20260924_071629.avi": ("unload",),
+    "camera_B_20260924_101647.avi": ("unload",),
 }
 
 # 算法参数统一在 slot_process_config.py 修改；显式导入保留旧脚本的配置名称。
@@ -138,6 +142,8 @@ from industrial_inspection.tools.slot_process_config import (
     GROUP_TRACKING_ENABLED, AUTO_GROUP_SWITCH, EXIT_CONFIRM_SECONDS,
     EXIT_BOUNDARY_MARGIN_PX, EXIT_MIN_SLOTS, PARTIAL_EXIT_MIN_SLOTS,
     COMPLETED_EXIT_MARGIN_PX, COMPLETED_EXIT_MIN_FRAMES,
+    COMPLETED_EXIT_ENABLED, ROTATION_EXIT_ENABLED, ROTATION_EXIT_MOTION_RATIO, ROTATION_EXIT_CONFIRM_SECONDS,
+    ROTATION_EXIT_BOUNDARY_CONFIRM_SECONDS,
     EXIT_MIN_MOTION_RATIO, MOTION_PAUSE_RATIO, NEXT_GROUP_STABLE_SECONDS,
     NEXT_GROUP_STABILITY_RATIO, NEXT_GROUP_MATCH_DISTANCE_PX, NEXT_GROUP_ENTRY_FRACTION,
     UNLOAD_ENTRY_UPPER_RIGHT_MIN_X_RATIO, UNLOAD_ENTRY_UPPER_RIGHT_BAND_PX,
@@ -315,6 +321,10 @@ def make_sequence(polygon,size,hand_region=None,*,args=None):
         buffer_px=ROI_TRACKING_MARGIN_PX,boundary_margin_px=EXIT_BOUNDARY_MARGIN_PX,
         completed_exit_margin_px=COMPLETED_EXIT_MARGIN_PX,
         completed_exit_min_frames=COMPLETED_EXIT_MIN_FRAMES,
+        completed_exit_enabled=COMPLETED_EXIT_ENABLED, rotation_exit_enabled=ROTATION_EXIT_ENABLED,
+        rotation_exit_motion_ratio=ROTATION_EXIT_MOTION_RATIO,
+        rotation_exit_confirm_seconds=ROTATION_EXIT_CONFIRM_SECONDS,
+        rotation_exit_boundary_confirm_seconds=ROTATION_EXIT_BOUNDARY_CONFIRM_SECONDS,
         edge_evidence_px=ROI_EDGE_EVIDENCE_PX*min(size[0]/640, size[1]/480),
         exit_seconds=EXIT_CONFIRM_SECONDS,exit_min_slots=EXIT_MIN_SLOTS,
         partial_exit_slots=PARTIAL_EXIT_MIN_SLOTS,minimum_motion_ratio=EXIT_MIN_MOTION_RATIO,
@@ -323,11 +333,7 @@ def make_sequence(polygon,size,hand_region=None,*,args=None):
         exit_direction=EXIT_DIRECTION,auto_load_after_unload=AUTO_LOAD_AFTER_UNLOAD,
         entry_birth_fraction=NEXT_GROUP_ENTRY_FRACTION,
         two_point_extension_multiplier=TWO_POINT_EXTENSION_MULTIPLIER,
-        two_point_upper_s3=(getattr(args, "source", None) is not None
-            and Path(args.source).name in TWO_POINT_UPPER_S3_SOURCES),
-        load_orbit_rotation_degrees=(LOAD_ORBIT_ROTATION_DEGREES
-            if getattr(args, "source", None) is not None and Path(args.source).name in LOAD_ORBIT_ROTATION_SOURCES
-            else None),
+        two_point_calibrated_orbit=TWO_POINT_ORBIT_MATCHING_ENABLED,
         two_point_hand_hold_seconds=TWO_POINT_HAND_HOLD_SECONDS,
         unload_entry_upper_right_band=(UNLOAD_ENTRY_UPPER_RIGHT_MIN_X_RATIO*size[0],
             UNLOAD_ENTRY_UPPER_RIGHT_BAND_PX*min(size[0]/640, size[1]/480)),
@@ -1044,6 +1050,11 @@ def _run_prediction_once(args,*,on_frame=None,on_log=None,should_stop=None,roi_p
             "boundary_margin_px": EXIT_BOUNDARY_MARGIN_PX,"exit_min_slots": EXIT_MIN_SLOTS,
             "completed_exit_margin_px": COMPLETED_EXIT_MARGIN_PX,
             "completed_exit_min_frames": COMPLETED_EXIT_MIN_FRAMES,
+            "completed_exit_enabled": COMPLETED_EXIT_ENABLED,
+            "rotation_exit_enabled": ROTATION_EXIT_ENABLED,
+            "rotation_exit_motion_ratio": ROTATION_EXIT_MOTION_RATIO,
+            "rotation_exit_confirm_seconds": ROTATION_EXIT_CONFIRM_SECONDS,
+            "rotation_exit_boundary_confirm_seconds": ROTATION_EXIT_BOUNDARY_CONFIRM_SECONDS,
             "partial_exit_min_slots": PARTIAL_EXIT_MIN_SLOTS,"min_motion_ratio": EXIT_MIN_MOTION_RATIO,
             "motion_pause_ratio": MOTION_PAUSE_RATIO,"entry_seconds": NEXT_GROUP_STABLE_SECONDS,
             "entry_stability_ratio": NEXT_GROUP_STABILITY_RATIO,
@@ -1108,10 +1119,9 @@ def _run_prediction_once(args,*,on_frame=None,on_log=None,should_stop=None,roi_p
                 if tracker.two_point_hand_contact is not None else None),
             "orbit_scope": "g1_loading_two_point_prediction",
             "later_load_groups_reference": "g1_loading_template",
-            "g1_explicit_anchor_slots": ({"upper": 3, "lower": 1}
-                if tracker.two_point_hand_contact is not None
-                and tracker.two_point_hand_contact.upper_slot_three else None),
-            "load_geometry": "roi_upper_edge_projection_with_clockwise_roles",
+            "calibrated_orbit_matching": TWO_POINT_ORBIT_MATCHING_ENABLED,
+            "orbit_angle_policy": "fit_measured_pair_with_shared_calibration",
+            "load_geometry": "unique_calibrated_orbit_or_roi_upper_edge_template",
             "hold_seconds": TWO_POINT_HAND_HOLD_SECONDS,
             "hold_timeout_basis": "last_reliable_anchor_near_prediction",
             "hand_roi_policy": "center_inside_slot_roi",

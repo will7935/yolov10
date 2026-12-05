@@ -159,44 +159,35 @@ class TwoPointNumberingTests(unittest.TestCase):
         self.assertEqual(info["status"], "ambiguous")
         self.assertEqual(info["candidate_count"], 2)
 
-    def test_confirmed_upper_s3_lower_s1_anchor_numbers_without_rotation_template_match(self):
+    def test_upper_lower_order_cannot_number_slots_without_reference(self):
         for reverse_ids in (False, True):
             with self.subTest(reverse_ids=reverse_ids):
                 t = tracker(False)
-                t.two_point_hand_contact.upper_slot_three = True
                 detected = objects()
                 if reverse_ids:
                     detected[0]['track_id'], detected[1]['track_id'] = 12, 11
                 for now in (0., .1, .2):
                     result = t.update(detected, now, roi_contour=ROI)
-                self.assertEqual(result['slot_numbering_status'], 'final')
-                self.assertEqual(t.byte_track_ids[2], detected[0]['track_id'])
-                self.assertEqual(t.byte_track_ids[0], detected[1]['track_id'])
-                self.assertEqual(t.initialization['inferred_slot_ids'], [2, 4])
-                self.assertEqual(t.initialization['two_point_numbering']['reference'],
-                                 'configured_upper_s3_lower_s1')
-                np.testing.assert_allclose(t.points, POINTS[[1, 3, 0, 2]])
+                self.assertEqual(result['slot_numbering_status'], 'provisional')
                 self.assertFalse(t.events)
 
-    def test_explicit_upper_s3_rule_is_only_applied_to_loading_g1(self):
+    def test_height_cannot_number_other_groups_without_reference(self):
         for group_id, phase in ((2, 'load'), (1, 'unload')):
             with self.subTest(group_id=group_id, phase=phase):
                 t = tracker(False)
                 t.group_id, t.phase = group_id, phase
-                t.two_point_hand_contact.upper_slot_three = True
                 for now in (0., .1, .2, .3):
                     result = t.update(objects(), now, roi_contour=ROI)
                 self.assertEqual(result['slot_numbering_status'], 'provisional')
 
-    def test_explicit_anchor_source_setting_is_scoped_to_confirmed_video(self):
+    def test_no_filename_specific_anchor_override_in_main_entry(self):
         from pathlib import Path
         from types import SimpleNamespace
         from industrial_inspection.tools.predict_slot_groups import make_sequence
-        for filename, expected in (('camera_B_20260924_062208.avi', True), ('other.mp4', False)):
+        for filename in ('camera_B_20260924_062208.avi', 'other.mp4'):
             sequence = make_sequence(ROI/400, (400, 400), args=SimpleNamespace(source=Path(filename)))
-            self.assertEqual(sequence.tracker.two_point_hand_contact.upper_slot_three, expected)
-            self.assertEqual(sequence._new_tracker(1, phase='load').two_point_hand_contact.upper_slot_three,
-                             expected)
+            self.assertFalse(hasattr(sequence.tracker.two_point_hand_contact, 'upper_slot_three'))
+            self.assertTrue(sequence._new_tracker(1, phase='load').two_point_hand_contact.calibrated_orbit)
 
 
 if __name__ == "__main__":

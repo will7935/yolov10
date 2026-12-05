@@ -1,4 +1,4 @@
-"""同一ROI内按顺序处理五组，可自动衔接下料和上料；以真实越界切组。"""
+"""同一ROI内按顺序处理五组；真实出界或可靠的大幅共同运动触发交接。"""
 from __future__ import annotations
 
 from collections import deque
@@ -27,6 +27,9 @@ class RoiGroupSequence:
     def __init__(self, tracker, contour, *, enabled=True, buffer_px=40,
                  boundary_margin_px=4, exit_seconds=.3, exit_min_slots=3,
                  completed_exit_margin_px=2, completed_exit_min_frames=2,
+                 completed_exit_enabled=True, rotation_exit_enabled=False,
+                 rotation_exit_motion_ratio=.5, rotation_exit_confirm_seconds=.1,
+                 rotation_exit_boundary_confirm_seconds=.3,
                  partial_exit_slots=2, minimum_motion_ratio=.5,
                  motion_pause_ratio=.18, entry_seconds=.5,
                  entry_stability_ratio=.12, entry_match_distance_px=40, exit_direction=None,
@@ -42,7 +45,7 @@ class RoiGroupSequence:
                  outside_mapping_quarantine_seconds=3.0,
                  use_previous_s4_layouts=False, edge_evidence_px=0.0,
                  unload_entry_upper_right_band=(0., 0.), two_point_extension_multiplier=0.,
-                 two_point_hand_hold_seconds=.8, load_numbering_calibration=None, two_point_upper_s3=False,
+                 two_point_hand_hold_seconds=.8, load_numbering_calibration=None, two_point_calibrated_orbit=False,
                  load_orbit_rotation_degrees=None):
         self.tracker = tracker
         self.contour = np.asarray(contour,dtype=np.float32)
@@ -72,6 +75,19 @@ class RoiGroupSequence:
             if not isinstance(frames, (int, np.integer)) or isinstance(frames, bool) or frames < 1:
                 raise ValueError("旧组未绑定轨迹的隔离出现帧数须为正整数")
         self.enabled, self.buffer_px, self.margin = enabled, buffer_px, boundary_margin_px
+        if (not np.isfinite(rotation_exit_motion_ratio) or rotation_exit_motion_ratio <= 0
+                or not np.isfinite(rotation_exit_confirm_seconds) or rotation_exit_confirm_seconds <= 0
+                or not np.isfinite(rotation_exit_boundary_confirm_seconds) or rotation_exit_boundary_confirm_seconds <= 0):
+            raise ValueError("转动换组的位移比例和确认时间须为正数")
+        self.completed_exit_enabled = bool(completed_exit_enabled)
+        self.rotation_exit_enabled = bool(rotation_exit_enabled)
+        self.rotation_exit_motion_ratio = float(rotation_exit_motion_ratio)
+        self.rotation_exit_confirm_seconds = float(rotation_exit_confirm_seconds)
+        self.rotation_exit_boundary_confirm_seconds = float(rotation_exit_boundary_confirm_seconds)
+        self._rotation_anchors = {}
+        self._rotation_candidate = None
+        self._rotation_history = deque()
+        self._exit_reason = 'observed_roi_exit'
         self.completed_exit_margin = float(completed_exit_margin_px)
         self.completed_exit_min_frames = int(completed_exit_min_frames)
         self.auto_load_after_unload = bool(auto_load_after_unload)
@@ -92,7 +108,7 @@ class RoiGroupSequence:
         if two_point_extension_multiplier:
             tracker.two_point_hand_contact = TwoPointHandContact(
                 two_point_extension_multiplier, self._upper_roi_edges, self.contour,
-                hold_seconds=two_point_hand_hold_seconds, upper_slot_three=two_point_upper_s3,
+                hold_seconds=two_point_hand_hold_seconds, calibrated_orbit=two_point_calibrated_orbit,
                 orbit_degrees=load_orbit_rotation_degrees)
         self.reject_transition_roi_detections = bool(reject_transition_roi_detections)
         self.reuse_excluded_slot_templates = bool(reuse_excluded_slot_templates)
@@ -1279,6 +1295,10 @@ class RoiGroupSequence:
         self.inside_seen, self.crossed = {}, {}
         self._inside_track_ids.clear()
         self._completed_exit_counts.clear()
+        self._rotation_anchors.clear()
+        self._rotation_candidate = None
+        self._rotation_history.clear()
+        self._exit_reason = 'observed_roi_exit'
         self.visible_history.clear()
         self.center_history.clear()
         self.center_history.append((now,self.anchor.copy()))
@@ -1322,6 +1342,73 @@ class RoiGroupSequence:
                 result.append(obj)
         return result
 
+    def _rotation_exit_support(self, tracker, reliable, now):
+        """Two continuous real identities must support cumulative outward motion."""
+        if (not self.rotation_exit_enabled or not self._observations_enabled or not tracker._region_formal_numbering
+                or tracker.phase == 'unload' and tracker.group_id == 5 and self.auto_load_after_unload):
+            self._rotation_candidate = None
+            self._rotation_history.clear()
+            self._rotation_anchors.clear()
+            return []
+        target = 'empty' if tracker.phase == 'unload' else 'filled'
+        completed = {e['slot_id'] for e in tracker.events
+                     if e.get('action') == tracker.phase and e.get('expected_action')
+                     and e.get('to') == target}
+        vectors = {}
+        threshold = self.anchor_spacing*self.rotation_exit_motion_ratio
+        for i, obj in reliable.items():
+            tid = obj.get('track_id')
+            if (tid is None or tid != tracker.byte_track_ids[i]
+                    or obj.get('detection_source') == 'local_crop'):
+                continue
+            point = np.asarray(obj['center'], dtype=float)
+            state = obj['class_name']
+            anchor = self._rotation_anchors.get(i)
+            if (anchor is None or anchor['id'] != tid or anchor['state'] != state
+                    or now-anchor['last_seen'] > tracker.lost_seconds):
+                anchor = dict(id=tid, state=state, point=point.copy(), since=now, last_seen=now)
+                self._rotation_anchors[i] = anchor
+            anchor['last_seen'] = now
+            delta = point-anchor['point']
+            distance = float(np.linalg.norm(delta))
+            if (now-anchor['since'] >= .25 and distance >= threshold
+                    and (self.configured_direction is None
+                         or np.dot(delta, self.configured_direction) >= distance*.3)):
+                vectors[i] = delta
+        # Collect reliable motion throughout the group; completion gates only
+        # the handoff, so delayed event publication cannot erase the start pose.
+        if completed != {1, 2, 3, 4}:
+            self._rotation_candidate = None
+            self._rotation_history.clear()
+            return []
+        pairs = [(i, j) for i in vectors for j in vectors if i < j
+                 and 1/3 <= np.linalg.norm(vectors[i])/np.linalg.norm(vectors[j]) <= 3
+                 and np.dot(vectors[i], vectors[j]) >= .5*np.linalg.norm(vectors[i])*np.linalg.norm(vectors[j])]
+        if not pairs:
+            self._rotation_candidate = None
+            self._rotation_history.clear()
+            return []
+        pair = next((p for p in pairs if self._rotation_candidate is not None
+                     and tuple(tracker.byte_track_ids[i] for i in p) == self._rotation_candidate[0]), pairs[0])
+        ids = tuple(tracker.byte_track_ids[i] for i in pair)
+        if self._rotation_candidate is None or self._rotation_candidate[0] != ids:
+            self._rotation_candidate = (ids, now)
+            self._rotation_history.clear()
+        points = np.asarray([reliable[i]['center'] for i in pair], dtype=float)
+        near_boundary = any(self._distance(point) <= self.margin for point in points)
+        confirm_seconds = (max(self.rotation_exit_confirm_seconds, self.rotation_exit_boundary_confirm_seconds)
+                           if near_boundary else self.rotation_exit_confirm_seconds)
+        self._rotation_history.append((now, points))
+        while (len(self._rotation_history) > 1 and
+               now-self._rotation_history[1][0]+1e-9 >= confirm_seconds):
+            self._rotation_history.popleft()
+        # Confirm transfer after the large motion settles, so incoming tracks
+        # cannot inherit apparent empty/full changes while the disk still turns.
+        stable = (now-self._rotation_history[0][0]+1e-9 >= confirm_seconds
+                  and max(float(np.max(np.linalg.norm(p-points, axis=1)))
+                          for _, p in self._rotation_history) <= self.anchor_spacing*.05)
+        return list(pair) if stable else []
+
     def _observe_motion(self, tracker, candidates, matches, now):
         """在状态确认前执行；单点配置按真实槽中心越界触发换组。"""
         previous_counts = self._completed_exit_counts
@@ -1355,7 +1442,7 @@ class RoiGroupSequence:
             and obj["track_id"] == tracker.byte_track_ids[i]
             and obj.get("detection_source") != "local_crop" for i, obj in reliable.items())
         target = "empty" if tracker.phase == "unload" else "filled"
-        completed = (self.exit_min_slots == 1 and self._observations_enabled
+        completed = (self.completed_exit_enabled and self.exit_min_slots == 1 and self._observations_enabled
                      and real_bound_count >= 2 and tracker._region_formal_numbering
                      and {e["slot_id"] for e in tracker.events
                          if e.get("action") == tracker.phase and e.get("expected_action", False)
@@ -1390,15 +1477,18 @@ class RoiGroupSequence:
         # 简化换组规则：配置为一个点时，任意一个已编号槽的真实中心越出
         # ROI 就立即进入退出状态，不再等待整组运动或多个槽同时越界。
         if self.exit_min_slots == 1:
-            if self.state == "active" and self.crossed:
+            rotation_slots = self._rotation_exit_support(tracker, reliable, now) if not self.crossed else []
+            if self.state == "active" and (self.crossed or rotation_slots):
                 self.state = "exiting"
+                self._exit_reason = 'observed_roi_exit' if self.crossed else 'observed_group_rotation'
                 self.direction = (self.configured_direction.copy() if self.configured_direction is not None
                                   else np.zeros(2, dtype=float))
-                self._required_crossings = 1
+                self._required_crossings = 1 if self.crossed else 0
                 self.exit_since = now
                 self._group_events.append({"type": "group_exiting", "group_id": tracker.group_id,
                                            "phase": tracker.phase, "at": now,
-                                           "moving_slot_ids": [i+1 for i in sorted(self.crossed)],
+                                           "trigger": self._exit_reason,
+                                           "moving_slot_ids": [i+1 for i in sorted(self.crossed or rotation_slots)],
                                            "completed_boundary_slot_ids": [i+1 for i in sorted(self.crossed)
                                                if self.crossed[i].get("completed_boundary")]})
                 # 返回False会暂停这一帧的空满确认；退出确认时间到后由update关闭当前组。
@@ -1486,7 +1576,7 @@ class RoiGroupSequence:
         order = snap["order_result"]
         operation = "fail" if order == "fail" else ("pass" if order == "pass" and snap["all_four_target_previously_verified"] else "pending")
         record = {"type": "group_closed","group_id": self.tracker.group_id,"phase": self.tracker.phase,
-                  "at": now,"close_reason": "observed_roi_exit","operation_result": operation,
+                  "at": now,"close_reason": self._exit_reason,"operation_result": operation,
                   "roi_observed_track_ids": sorted(self._group_roi_tracks.get(
                       (self.tracker.phase, self.tracker.group_id), {})),
                   "roi_observed_track_frame_counts": {track_id: track['inside_frames']
