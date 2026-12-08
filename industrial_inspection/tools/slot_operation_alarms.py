@@ -89,7 +89,8 @@ class SlotMotionAlarmReview:
         retained, ignored = [], []
         for event in events:
             at = event.get('time_upper', event.get('confirmed_at'))
-            valid = any(r['start']-1e-6 <= at and (r['end'] is None or at <= r['end']+1e-6)
+            # end is the first moving frame, not the last stationary frame.
+            valid = any(r['start']-1e-6 <= at and (r['end'] is None or at < r['end']-1e-6)
                         for r in record['ranges'])
             if valid:
                 retained.append(event)
@@ -154,7 +155,8 @@ def group_operation_alarms(snapshot, events, numbering, now, *, close_reason=Non
         latest, baseline = history[-1], accepted[-1]
         seen_at = slot.get('last_seen_at')
         stationary_observation = (seen_at is not None and slot.get('last_confirmed_state') == latest.get('to')
-            and any(r['start'] <= seen_at and (r['end'] is None or seen_at <= r['end']) for r in ranges))
+            and any(r['start']-1e-6 <= seen_at and (r['end'] is None or seen_at < r['end']-1e-6)
+                    for r in ranges))
         if ((latest['slot_id'], latest['action'], latest.get('time_upper')) in ignored_keys
                 and not latest.get('expected_action') and baseline.get('expected_action')
                 and baseline.get('to') == target and not stationary_observation):

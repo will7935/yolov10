@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import itertools
+from copy import deepcopy
 from collections import deque
 from dataclasses import dataclass
 
@@ -400,6 +401,8 @@ class SlotGroupTracker:
         # itself. This list is permuted together with geometry when S1-S4 are
         # assigned, so display and event records can map BT IDs to formal slots.
         self.byte_track_ids = [None] * 4
+        self._recovery_reference_points = None
+        self._recovery_pose_rejections = set()
         self._completed_load_track_ids = None
         self._load_bindings_frozen_at = None
         self.track_store = None  # Shared video-wide state; assigned by RoiGroupSequence.
@@ -516,6 +519,7 @@ class SlotGroupTracker:
         self._provisional_missing_since = {}
         self._provisional_last_real_centers = {}
         self._provisional_quarantined_track_ids = set()
+        self._quarantine_recovery_review = None
         self._provisional_reidentification_events = []
         self.initialization = {"status": "waiting" if centers is None else "ready",
             "method": "yolo_box_centers" if centers is None else "provided_centers",
@@ -1198,6 +1202,9 @@ class SlotGroupTracker:
 
     def _hand_contact_index(self):
         if self.phase != "load":
+            if (self.initialization.get('reason')=='stopped_template_selection'
+                    and len(self.initialization['inferred_slot_ids'])==1):
+                return self.initialization['inferred_slot_ids'][0]-1
             return self._s4_index()
         index = self.inferred_load_contact_index()
         if index is None or index == 3:
@@ -1318,6 +1325,43 @@ class SlotGroupTracker:
             remaining_cols = [col for col in remaining_cols if candidates[col].get('track_id') is None]
         if not remaining_rows or not remaining_cols:
             return matches
+        recovery_pose = self._recovery_reference_points
+        if (self.points is not None and self._region_formal_numbering and recovery_pose is not None
+                and len(matches) >= 2):
+            # Recover a new ID against the operating pose supported by retained
+            # IDs. A drifted last box must neither attract a departing object
+            # nor prevent the real slot from returning under a new ID.
+            support = [row for row, col in matches.items()
+                       if not candidates[col].get('conflict')
+                       and candidates[col].get('detection_source') != 'local_crop']
+            if len(support) >= 2:
+                old = recovery_pose[support].astype(np.float32)
+                new = np.asarray([candidates[matches[row]]['center']
+                                  for row in support], dtype=np.float32)
+                transform, _ = cv2.estimateAffinePartial2D(old, new, method=cv2.LMEDS)
+                if transform is not None and np.isfinite(transform).all():
+                    singular = np.linalg.svd(transform[:, :2], compute_uv=False)
+                    residual = np.linalg.norm(old @ transform[:, :2].T + transform[:, 2]-new, axis=1)
+                    if (singular.min() >= .8
+                            and singular.max() <= 1.2 and max(residual) <= max(2., gate*.4)):
+                        projected = recovery_pose @ transform[:, :2].T + transform[:, 2]
+                        distances = distances.copy()
+                        for row in remaining_rows:
+                            for col in remaining_cols:
+                                if candidates[col].get('track_id') is not None:
+                                    error = np.linalg.norm(projected[row]-candidates[col]['center'])
+                                    if distances[row, col] < 1e6:
+                                        distances[row, col] = error
+                                        key = (row, candidates[col]['track_id'])
+                                        if error > gate:
+                                            self._recovery_pose_rejections.add(key)
+                                        else:
+                                            self._recovery_pose_rejections.discard(key)
+        # Losing a peer must not bypass a rejection made with stronger geometry.
+        for row in remaining_rows:
+            for col in remaining_cols:
+                if (row, candidates[col].get('track_id')) in self._recovery_pose_rejections:
+                    distances[row, col] = 1e6
         sub = distances[np.ix_(remaining_rows, remaining_cols)]
         cost = np.concatenate((np.where(sub <= gate, sub, 1e6),
                                np.full((len(remaining_rows), len(remaining_rows)), gate + 1)), axis=1)
@@ -1676,6 +1720,10 @@ class SlotGroupTracker:
                     not stable or now-self._initial_since+1e-9 < numbering_seconds):
                 return {**self.snapshot(), "new_events": []}
             numbering_points = points
+            if (getattr(self,'require_current_entry_stability',False) and not stable
+                    and len(reliable)<3):
+                self.initialization['reason'] = 'waiting_for_current_stationary_geometry'
+                return {**self.snapshot(), 'new_events': []}
             if not stable:
                 # 第四槽可能直到下一次转位才解除遮挡。已有三槽的停稳姿态可
                 # 作为编号参考，按同三条轨迹把新见第四槽还原到该姿态。
@@ -1786,6 +1834,67 @@ class SlotGroupTracker:
                 inferred_slot_ids=inferred_slot_ids,
                 required_slot_count=3 if inferred_slot_ids else 4)
         return {**self.snapshot(), "new_events": recovered}
+
+    def initialize_selected_group(self, selection, now, *, reset_track_ids=(), segment_start=None):
+        """Commit independently reviewed real members in template S order."""
+        if self.points is not None:
+            raise ValueError('A numbered group cannot be reselected')
+        view = self._provisional or self
+        previous_ids = view.byte_track_ids if view.points is not None else view._entry_track_ids
+        old = {tid:slot for tid,slot in zip(previous_ids,view.slots) if tid is not None}
+        old_events = view.events if view.points is not None else view._entry_events
+        new_roles = {o['track_id']:i+1 for i,o in enumerate(selection.observations) if o is not None}
+        events = []
+        for event in old_events:
+            index = event['slot_id']-1
+            tid = previous_ids[index] if index<len(previous_ids) else None
+            if (tid in new_roles and tid not in reset_track_ids and not event.get('inferred')
+                    and (segment_start is None or event['confirmed_at']>=segment_start)):
+                events.append({**event,'slot_id':new_roles[tid],'reported_at':float(now),
+                               'recovered_before_initialization':event['confirmed_at']<now})
+        self.slots,self.byte_track_ids = [],[]
+        missing = set(range(4))-selection.measured
+        for i,obj in enumerate(selection.observations):
+            tid = None if obj is None else obj['track_id']
+            slot = old.get(tid) if tid not in reset_track_ids else None
+            record = self.track_store.tracks.get(tid) if self.track_store is not None else None
+            baseline = None if record is None or tid in reset_track_ids else record['state']
+            if (baseline is not None and baseline.confirmation_source=='yolo'
+                    and baseline.evidence_time is not None
+                    and (segment_start is None or baseline.evidence_time>=segment_start)):
+                slot = deepcopy(baseline)
+            slot = slot or SlotState(i+1)
+            slot.slot_id = i+1
+            slot.geometry_inferred = i in missing
+            slot.three_point_prediction_origin = i in missing
+            self.slots.append(slot);self.byte_track_ids.append(tid)
+        self.points = selection.layout.copy()
+        self.reference_points,self.canonical_points = self.points.copy(),self.points.copy()
+        self.group_transform = np.array([[1.,0.,0.],[0.,1.,0.]])
+        self.transform_valid_this_frame,self.transform_fit_error = False,None
+        self.transform_support_slot_ids = [i+1 for i in sorted(selection.measured)]
+        self.transform_support_byte_track_ids = [self.byte_track_ids[i] for i in sorted(selection.measured)]
+        self._predicted_indices = missing
+        self.last_geometry_time = now
+        self.events = events
+        self._provisional = None
+        self._provisional_inferred_slot_ids.clear()
+        self._entry_points = None
+        self._entry_track_ids,self._entry_events = [],[]
+        self._entry_inferred_indices.clear()
+        self._entry_canonical_points = None
+        self._clear_entry_s4_lock('stopped_template_selection')
+        sizes = [o['xyxy'][2:]-np.asarray(o['xyxy'][:2]) for o in selection.observations if o is not None]
+        for i in missing:self.slots[i].box_size_wh=tuple(np.median(sizes,axis=0))
+        self.initialization.update(status='ready',reason='stopped_template_selection',
+            initialized_at=float(now),initial_centers_xy=self.points.tolist(),
+            numbering_reference_centers_xy=self.points.tolist(),
+            geometry_seen_slot_ids=self.transform_support_slot_ids,
+            geometry_seen_track_ids=self.transform_support_byte_track_ids,
+            inferred_slot_ids=[i+1 for i in sorted(missing)],required_slot_count=len(selection.measured),
+            machine_center_numbering=dict(status='stopped_template_selection'))
+        self._seed_formal_s4_detection_cache(now)
+        return events
 
     def _try_two_point_load_numbering(self, now):
         contact = self.two_point_hand_contact
@@ -2468,6 +2577,15 @@ class SlotGroupTracker:
         if recovery_pending:
             self.initialization.update(reason="waiting_for_provisional_id_recovery",
                                        stable_frames=self._initial_count)
+            return []
+        stale_real = [row for row in provisional_missing_rows
+                      if row not in self._provisional_inferred_slot_ids
+                      and now-self._provisional_missing_since.get(row, now) > self.lost_seconds]
+        if recheck_initial_unload and self.phase == 'unload' and self.group_id == 1 and stale_real:
+            # Historical visibility is not current measured geometry. Explicit
+            # three-point predictions retain their separate initialization path.
+            self.initialization.update(reason="waiting_for_current_real_slot_support",
+                                       stale_real_slot_indices=sorted(stale_real))
             return []
         if (len(self._initial_seen) < required_seen or self._initial_count < self.initialization_frames
                 or self._initial_since is None
@@ -3402,6 +3520,70 @@ class SlotGroupTracker:
         slot.prediction_contact = None
         return event, diagnostic
 
+    def _review_quarantined_slot_recovery(self, objects, hands, now, enabled, roi_contour):
+        """Recheck an isolated ID only after three retained real peers locate one lost slot."""
+        previous, self._quarantine_recovery_review = self._quarantine_recovery_review, None
+        if (not enabled or self.points is None or self.identity_lost
+                or not self._provisional_quarantined_track_ids or self.freeze_completed_load_bindings()):
+            return
+        all_candidates = self._candidates(objects)
+        visible_ids = {o.get('track_id') for o in all_candidates}
+        active = [o for o in all_candidates if o.get('track_id') not in self._provisional_quarantined_track_ids]
+        gate = self._point_tracking_gate or self._spacing()*self.match_distance_ratio
+        matches = self._associate(active,gate)
+        support = [i for i,c in matches.items() if active[c].get('track_id') == self.byte_track_ids[i]
+                   and self.byte_track_ids[i] is not None and not active[c]['conflict']
+                   and active[c].get('detection_source') != 'local_crop'
+                   and not self._occluded(active[c],hands)]
+        if len(support)!=3:
+            return
+        row = next(i for i in range(4) if i not in support)
+        old_id = self.byte_track_ids[row]
+        if old_id is None or old_id in visible_ids:
+            return
+        record = self.track_store.tracks.get(old_id) if self.track_store is not None else None
+        last_seen = record['last_seen'] if record is not None else self.slots[row].last_seen
+        if last_seen is None or now-last_seen <= self.lost_seconds:
+            return
+        old = self.reference_points[support].astype(np.float32)
+        new = np.asarray([active[matches[i]]['center'] for i in support],dtype=np.float32)
+        transform,_ = cv2.estimateAffinePartial2D(old,new,method=cv2.LMEDS)
+        if transform is None or not np.isfinite(transform).all():
+            return
+        singular = np.linalg.svd(transform[:,:2],compute_uv=False)
+        residual = np.linalg.norm(old @ transform[:,:2].T+transform[:,2]-new,axis=1)
+        if singular.min()<.8 or singular.max()>1.2 or max(residual)>max(2.,gate*.4):
+            return
+        projected = self.reference_points @ transform[:,:2].T+transform[:,2]
+        eligible = [o for o in all_candidates if o.get('track_id') not in self.byte_track_ids
+                    and o.get('track_id') is not None and not o['conflict']
+                    and o.get('detection_source') != 'local_crop' and not self._occluded(o,hands)
+                    and np.linalg.norm(o['center']-projected[row])<=gate
+                    and (roi_contour is None or cv2.pointPolygonTest(roi_contour,
+                         tuple(map(float,o['center'])),False)>=0)]
+        if len(eligible)!=1 or eligible[0]['track_id'] not in self._provisional_quarantined_track_ids:
+            return
+        obj=eligible[0];tid=obj['track_id']
+        record = self.track_store.tracks.get(tid) if self.track_store is not None else None
+        if record is not None and (record['owner'] not in (None,(self.phase,self.group_id))
+                                  or record['slot_id'] not in (None,row+1)):
+            return
+        revised=projected.copy();revised[row]=obj['center']
+        if not valid_slot_geometry(revised):
+            return
+        key=(row,tid,tuple(self.byte_track_ids[i] for i in support))
+        count=previous[1]+1 if previous is not None and previous[0]==key else 1
+        self._quarantine_recovery_review=key,count
+        if count<max(2,self.initialization_frames):
+            return
+        self._provisional_quarantined_track_ids.discard(tid)
+        self.byte_track_ids[row]=tid
+        self.reference_points[row]=self.points[row]=obj['center']
+        self.initialization['provisional_quarantined_track_ids']=sorted(self._provisional_quarantined_track_ids)
+        self.initialization.setdefault('quarantined_slot_recoveries',[]).append(dict(
+            at=float(now),slot_id=row+1,from_track_id=old_id,to_track_id=tid,
+            support_track_ids=list(key[2]),distance_px=float(np.linalg.norm(obj['center']-projected[row]))))
+
     def update(self, objects, now, *, observations_enabled=True, initialization_objects=None,
                roi_contour=None, before_observe=None, translation_direction=None,
                s4_position_candidates=(), recheck_initial_unload=False, load_support_resolver=None,
@@ -3435,10 +3617,12 @@ class SlotGroupTracker:
         self.transform_support_slot_ids = []
         self.transform_support_byte_track_ids = []
         self.transform_fit_error = None
+        self._review_quarantined_slot_recovery(objects,
+            [o for o in objects if o['class_name']=='hand'],now,observations_enabled,roi_contour)
         candidate_objects = objects
         if self.points is not None and self._provisional_quarantined_track_ids:
-            # IDs isolated while the provisional group was being established
-            # remain rejected for this group after formal numbering too.
+            # Only candidates passing the recovery review above may leave
+            # initialization quarantine after internal numbering.
             candidate_objects = [o for o in objects if not (
                 o.get("class_name") in SLOT_STATES
                 and o.get("track_id") is not None

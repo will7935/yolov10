@@ -41,6 +41,8 @@ from industrial_inspection.tools.slot_process_config import (
     LOAD_CONTACT_HAND_REDETECT_ENABLED, LOAD_CONTACT_HAND_REDETECT_SECONDS,
     LOAD_CONTACT_HAND_REDETECT_WEIGHTS)
 from industrial_inspection.tools.slot_process_config import TWO_POINT_ORBIT_MATCHING_ENABLED
+from industrial_inspection.tools.slot_process_config import INDEPENDENT_TURN_ENABLED
+from industrial_inspection.tools.slot_process_config import STOPPED_GROUP_SELECTION_ENABLED
 from industrial_inspection.tools.slot_roi import draw_roi, pixel_polygon, load_roi, select_roi
 from industrial_inspection.tools.slot_byte_tracker import SlotByteTracker
 from industrial_inspection.tools.hatch_loading_inspection import (
@@ -317,6 +319,7 @@ def make_sequence(polygon,size,hand_region=None,*,args=None):
     calibration = SlotPerspectiveNumbering.for_source(LOAD_NUMBERING_CALIBRATION_FILE,
         getattr(args, "source", None), size)
     return RoiGroupSequence(tracker,pixel_polygon(polygon,size),enabled=AUTO_GROUP_SWITCH,
+        independent_turn_enabled=INDEPENDENT_TURN_ENABLED,
         load_numbering_calibration=calibration,
         buffer_px=ROI_TRACKING_MARGIN_PX,boundary_margin_px=EXIT_BOUNDARY_MARGIN_PX,
         completed_exit_margin_px=COMPLETED_EXIT_MARGIN_PX,
@@ -339,6 +342,7 @@ def make_sequence(polygon,size,hand_region=None,*,args=None):
             UNLOAD_ENTRY_UPPER_RIGHT_BAND_PX*min(size[0]/640, size[1]/480)),
         reject_transition_roi_detections=REJECT_TRANSITION_ROI_DETECTIONS,
         reuse_excluded_slot_templates=REUSE_EXCLUDED_SLOT_TEMPLATES,
+        stopped_group_selection_enabled=STOPPED_GROUP_SELECTION_ENABLED,
         excluded_template_stop_seconds=EXCLUDED_TEMPLATE_STOP_SECONDS,
         excluded_template_stability_px=EXCLUDED_TEMPLATE_STABILITY_PX*min(size[0]/640, size[1]/480),
         transition_quarantine_min_frames=TRANSITION_QUARANTINE_MIN_FRAMES,
@@ -720,12 +724,20 @@ def draw_all_detection_boxes(frame, detections, snapshot, sequence):
 
 
 def draw_predicted_slot_boxes(frame, slots, roi_contour, *, color=(0, 220, 255), label_prefix="S",
-                              absolute=False, preview=False):
+                              absolute=False, preview=False, two_point_contacts=(), group_id=None):
     """Show geometry-backed virtual slot tracks as dashed boxes inside the ROI."""
     for slot in slots:
         box = slot.get("tracking_box_xyxy")
         center = slot.get("center_xy")
         if box is None or center is None or cv2.pointPolygonTest(roi_contour, tuple(center), False) < 0:
+            continue
+        # A verified 2PT overlay already shows this same slot and its contact
+        # status. Keep its actual contact box; do not paint a second outline.
+        # Unnumbered previews and different positions remain distinguishable.
+        if (slot.get("slot_id") is not None and slot.get("group_id") == group_id
+                and any(item.get("slot_id") == slot["slot_id"]
+                        and np.linalg.norm(np.subtract(item["center_xy"], center)) <= 2.
+                        for item in two_point_contacts)):
             continue
         contact = slot.get("hand_contact") if preview else None
         box_color = (160, 160, 160) if slot.get("position_is_held") else color
@@ -1580,6 +1592,7 @@ def _run_prediction_once(args,*,on_frame=None,on_log=None,should_stop=None,roi_p
                                              and not sequence.is_retired_track(item.get('track_id'))]
                             draw_slot_tracks(plotted, display_slots, snapshot, sequence.contour)
                     preview = snapshot.get("three_point_preview")
+                    two_point_contacts = snapshot.get("two_point_hand_contacts", ())
                     if preview is not None:
                         draw_predicted_slot_boxes(plotted, (preview,), sequence.contour, preview=True)
                     else:
@@ -1587,8 +1600,9 @@ def _run_prediction_once(args,*,on_frame=None,on_log=None,should_stop=None,roi_p
                             [slot for slot in snapshot.get("slots", []) if slot.get("position_is_prediction")],
                             sequence.contour,
                             label_prefix="S" if snapshot.get("slot_numbering_status") == "final" else None,
-                            absolute=DISPLAY_ABSOLUTE_SLOT_NUMBERS)
-                    draw_two_point_hand_contacts(plotted, snapshot.get("two_point_hand_contacts", ()))
+                            absolute=DISPLAY_ABSOLUTE_SLOT_NUMBERS,
+                            two_point_contacts=two_point_contacts, group_id=snapshot["group_id"])
+                    draw_two_point_hand_contacts(plotted, two_point_contacts)
                     draw_load_trajectory_reviews(plotted, snapshot)
                     if DRAW_SLOT_ROI:
                         draw_roi(plotted,polygon)

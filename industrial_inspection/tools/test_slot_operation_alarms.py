@@ -32,6 +32,31 @@ def stationary_review():
 
 
 class EntryAlarmTests(unittest.TestCase):
+    def test_motion_boundary_reversal_cannot_erase_completed_load(self):
+        s = snapshot()
+        s.update(phase='load', group_id=3)
+        for slot in s['slots']:
+            slot.update(last_confirmed_state='filled', last_seen_at=40.)
+        s['slots'][2]['last_confirmed_state'] = 'empty'
+        events = [dict(event(i, 'load', 34.+j), expected_action=True)
+                  for j, i in enumerate((4, 2, 1, 3))]
+        events.append(dict(event(3, 'unload', 40.), expected_action=False))
+        original = deepcopy(events)
+        review = stationary_review()
+        review.groups[('load', 3)] = review.groups[('unload', 2)]
+        review.groups[('load', 3)]['ranges'][0]['end'] = 40.
+        self.assertEqual(group_operation_alarms(s, events, {}, 41.,
+            close_reason='observed_group_rotation', motion_review=review), [])
+        self.assertEqual(s['alarm_order_result'], 'pass')
+        self.assertEqual(s['slots'][2]['reviewed_last_confirmed_state'], 'filled')
+        self.assertEqual(s['slots'][2]['last_confirmed_state'], 'empty')
+        self.assertEqual(events, original)
+        # A real reversal just before the moving boundary remains an alarm.
+        events[-1]['time_upper'] = 39.99
+        alarms = group_operation_alarms(s, events, {}, 41.,
+            close_reason='observed_group_rotation', motion_review=review)
+        self.assertTrue(any(a.get('reason') == 'unexpected_action' for a in alarms))
+
     def test_intermittent_moving_pair_confirms_motion_without_bridging_a_stop(self):
         review = stationary_review()
         for now, shift in ((32.9, 12), (33., None), (33.1, 25)):

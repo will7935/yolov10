@@ -28,7 +28,7 @@ from industrial_inspection.tools.detection_display import draw_detection_legend,
 # 用户配置：在这里修改，然后在 PyCharm / VS Code 中直接运行此文件。
 # Windows 路径请保留 r 前缀，避免反斜杠被解释为转义字符。
 # =============================================================================
-SOURCE_VIDEO = Path(r"I:\youyan\test_dataset\测试视频26\camera_B_20260924_161009.avi")
+SOURCE_VIDEO = Path(r"I:\德州有研视频数据集\第二次数据\2026-09-23\event_20260923_153935\camera_B_20260923_153935.avi")
 # I:\youyan\test_dataset\测试视频1\camera_B_20260924_021033.avi
 # I:\youyan\test_dataset\测试视频2\camera_B_20260923_143845.avi
 # I:\youyan\test_dataset\测试视频3\camera_B_20260924_013432.avi
@@ -55,6 +55,7 @@ SOURCE_VIDEO = Path(r"I:\youyan\test_dataset\测试视频26\camera_B_20260924_16
 # I:\youyan\test_dataset\测试视频24\camera_B_20260924_162510.avi
 # I:\youyan\test_dataset\测试视频25\camera_B_20260924_153729.avi
 # I:\youyan\test_dataset\测试视频26\camera_B_20260924_161009.avi
+# I:\youyan\test_dataset\测试视频27\camera_B_20260924_011556.avi
 # I:\youyan\test_dataset\四框复用混组\camera_B_20260923_103848.avi
 MODEL_WEIGHTS = Path(r"C:\Users\win10\xanylabeling_data\trainer\ultralytics\runs\detect\exp3.5\weights\best.pt")
 
