@@ -7,20 +7,32 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from industrial_inspection.tools.slot_template_limits import TemplateMatchLimits
+from industrial_inspection.tools.slot_process_config import template_matching_config
+
 
 class SlotPerspectiveNumbering:
-    def __init__(self, config, image_size):
-        self.config = config
+    def __init__(self, config, image_size, *, matching_config=None):
+        settings = template_matching_config() | (matching_config or {})
+        # Legacy algorithm keys in calibration files must not override process settings.
+        self.config = {key: value for key, value in config.items() if key not in settings} | settings
         self.image_size = np.asarray(image_size, dtype=float)
         self.calibration_size = np.asarray(config["image_size"], dtype=float)
         self.homography = np.asarray(config["homography"], dtype=float)
         self.rotation_degrees = float(config["unload_to_load_clockwise_degrees"])
-        self.angle_tolerance = float(config.get("angle_tolerance_degrees", 25))
-        self.maximum_error_ratio = float(config.get("maximum_error_ratio", .45))
-        same_pose = config.get("same_pose_mode", {})
-        self.same_pose_enabled = bool(same_pose.get("enabled", False))
-        self.same_pose_tolerance = float(same_pose.get("angle_tolerance_degrees", 10))
-        self.same_pose_maximum_error = float(same_pose.get("maximum_error_ratio", .1))
+        self.angle_tolerance = float(settings["angle_tolerance_degrees"])
+        self.maximum_error_ratio = float(settings["maximum_error_ratio"])
+        matching = settings["template_matching"]
+        self.same_phase_limits = TemplateMatchLimits.from_config(matching.get("same_phase"))
+        self.cross_phase_limits = TemplateMatchLimits.from_config(matching.get("cross_phase"), cross_phase=True)
+        self.triplet_maximum_error_ratio = float(matching.get("triplet_maximum_error_ratio",
+            template_matching_config()["template_matching"]["triplet_maximum_error_ratio"]))
+        if not np.isfinite(self.triplet_maximum_error_ratio) or not 0 < self.triplet_maximum_error_ratio < 1:
+            raise ValueError("Invalid triplet template error ratio")
+        same_pose = settings["same_pose_mode"]
+        self.same_pose_enabled = bool(same_pose["enabled"])
+        self.same_pose_tolerance = float(same_pose["angle_tolerance_degrees"])
+        self.same_pose_maximum_error = float(same_pose["maximum_error_ratio"])
         self.rotation_mode = None
         self.rotation_mode_diagnostic = {"status": "waiting_for_measured_quartet"}
         self._rotation_review = None
@@ -38,13 +50,13 @@ class SlotPerspectiveNumbering:
             raise ValueError("Invalid slot perspective numbering calibration")
 
     @classmethod
-    def for_source(cls, filename, source, image_size):
+    def for_source(cls, filename, source, image_size, *, matching_config=None):
         """Apply the configured camera-plane calibration to every input video."""
         if not filename or source is None:
             return None
         with Path(filename).open(encoding="utf-8") as stream:
             config = json.load(stream)
-        return cls(config, image_size)
+        return cls(config, image_size, matching_config=matching_config)
 
     def project(self, points):
         points = np.asarray(points, dtype=float)*self.calibration_size/self.image_size
@@ -52,6 +64,14 @@ class SlotPerspectiveNumbering:
         if not np.isfinite(homogeneous).all() or np.any(np.abs(homogeneous[:, 2]) < 1e-9):
             raise ValueError("Slot position lies outside the calibrated perspective plane")
         return homogeneous[:, :2]/homogeneous[:, 2:]
+
+    def unproject(self, points):
+        """Return calibrated plane coordinates to the current camera image."""
+        points = np.asarray(points, dtype=float)
+        homogeneous = np.column_stack((points, np.ones(len(points)))) @ np.linalg.inv(self.homography).T
+        if not np.isfinite(homogeneous).all() or np.any(np.abs(homogeneous[:, 2]) < 1e-9):
+            raise ValueError("Slot position crosses the calibrated plane horizon")
+        return homogeneous[:, :2]/homogeneous[:, 2:]*self.image_size/self.calibration_size
 
     @staticmethod
     def fit_rotation(reference, current):
@@ -78,6 +98,9 @@ class SlotPerspectiveNumbering:
         return homogeneous[:, :2]/homogeneous[:, 2:]*self.image_size/self.calibration_size
 
     def _rotation_parameters(self, same_load_pose=False):
+        if same_load_pose:
+            return (0., self.same_phase_limits.angle_tolerance_degrees,
+                    self.same_phase_limits.maximum_error_ratio)
         if not same_load_pose and self.rotation_mode == "same_pose":
             return 0., self.same_pose_tolerance, self.same_pose_maximum_error
         return (0. if same_load_pose else self.rotation_degrees,
@@ -184,6 +207,7 @@ class SlotPerspectiveNumbering:
         if spacing < 1e-6:
             return None, dict(diagnostic, status="invalid_geometry")
         inferred = set(inferred_indices)
+        limits = self.same_phase_limits if same_load_pose else self.cross_phase_limits
         alternatives = []
         for shift in range(4):
             order = np.empty(4, dtype=int)
@@ -194,13 +218,22 @@ class SlotPerspectiveNumbering:
             angle, scale, residual = self.fit_rotation(reference[measured], current[order[measured]])
             angle_error = abs((angle-expected+180) % 360-180)
             error_ratio = residual/(spacing*max(scale, 1e-9))
+            radians = np.radians(angle)
+            rotation = np.array([[np.cos(radians), np.sin(radians)],
+                                 [-np.sin(radians), np.cos(radians)]])
+            fitted = ((reference-reference[measured].mean(0)) @ rotation*scale
+                      + current[order[measured]].mean(0))
+            allowed, bounds = limits.review(reference, fitted, scale)
             alternatives.append((angle_error, order, dict(diagnostic,
+                **bounds, transform_allowed=allowed,
                 clockwise_degrees=angle, angle_error_degrees=angle_error, scale=scale,
                 error_ratio=error_ratio, measured_support=len(measured))))
         angle_error, order, diagnostic = min(alternatives, key=lambda item: item[0])
         if angle_error > angle_tolerance:
             return None, dict(diagnostic, status="rotation_mismatch")
-        if not .5 <= diagnostic["scale"] <= 2 or diagnostic["error_ratio"] > maximum_error:
+        if not diagnostic["transform_allowed"]:
+            return None, diagnostic
+        if diagnostic["error_ratio"] > maximum_error:
             return None, dict(diagnostic, status="layout_mismatch")
         return order, dict(diagnostic, status="matched", point_indices_in_slot_order=order.tolist())
 
@@ -221,7 +254,8 @@ class SlotPerspectiveNumbering:
         error = residual/(spacing*max(scale, 1e-9))
         info = {"status": "aligned", "clockwise_degrees": angle, "scale": scale,
                 "error_ratio": error, "measured_support": len(anchors)}
-        if not .5 <= scale <= 2 or error > self.maximum_error_ratio:
+        if (not self.same_phase_limits.minimum_scale <= scale <= self.same_phase_limits.maximum_scale
+                or error > self.same_phase_limits.maximum_error_ratio):
             return None, dict(info, status="layout_mismatch")
         radians = np.radians(angle)
         rotation = np.array([[np.cos(radians), np.sin(radians)],
@@ -310,7 +344,8 @@ class SlotPerspectiveNumbering:
         edge = np.asarray(layout[1])-layout[0]
         normal = np.array([-edge[1], edge[0]])
         normal *= np.sign(normal @ direction)
-        accepted, rejected = [], {"angle": 0, "scale": 0, "side": 0, "roi": 0, "geometry": 0}
+        limits = self.same_phase_limits if same_load_pose else self.cross_phase_limits
+        accepted, rejected = [], {"angle": 0, "scale": 0, "center": 0, "side": 0, "roi": 0, "geometry": 0}
         for shift in range(4):
             order = np.empty(4, dtype=int)
             order[rings[0]] = np.roll(rings[1], shift)
@@ -321,13 +356,17 @@ class SlotPerspectiveNumbering:
             if error > tolerance:
                 rejected["angle"] += 1
                 continue
-            if not .5 <= scale <= 2:
+            if not limits.minimum_scale <= scale <= limits.maximum_scale:
                 rejected["scale"] += 1
                 continue
             radians = np.radians(angle)
             rotation = np.array([[np.cos(radians), np.sin(radians)],
                                  [-np.sin(radians), np.cos(radians)]])
             projected = (source-measured.mean(0)) @ rotation*scale+current[:2].mean(0)
+            allowed, bounds = limits.review(source, projected, scale)
+            if not allowed:
+                rejected["center"] += 1
+                continue
             homogeneous = np.column_stack((projected, np.ones(4))) @ np.linalg.inv(self.homography).T
             if np.any(np.abs(homogeneous[:, 2]) < 1e-9):
                 rejected["geometry"] += 1
@@ -345,6 +384,7 @@ class SlotPerspectiveNumbering:
                 rejected["geometry"] += 1
                 continue
             accepted.append((tuple(int(i) for i in roles), dict(info,
+                **bounds,
                 clockwise_degrees=angle, angle_error_degrees=error, scale=scale,
                 preview_error_ratio=preview_error)))
         info = dict(info, candidate_count=len(accepted), rejected_candidates=rejected)

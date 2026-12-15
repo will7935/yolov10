@@ -32,31 +32,6 @@ def stationary_review():
 
 
 class EntryAlarmTests(unittest.TestCase):
-    def test_motion_boundary_reversal_cannot_erase_completed_load(self):
-        s = snapshot()
-        s.update(phase='load', group_id=3)
-        for slot in s['slots']:
-            slot.update(last_confirmed_state='filled', last_seen_at=40.)
-        s['slots'][2]['last_confirmed_state'] = 'empty'
-        events = [dict(event(i, 'load', 34.+j), expected_action=True)
-                  for j, i in enumerate((4, 2, 1, 3))]
-        events.append(dict(event(3, 'unload', 40.), expected_action=False))
-        original = deepcopy(events)
-        review = stationary_review()
-        review.groups[('load', 3)] = review.groups[('unload', 2)]
-        review.groups[('load', 3)]['ranges'][0]['end'] = 40.
-        self.assertEqual(group_operation_alarms(s, events, {}, 41.,
-            close_reason='observed_group_rotation', motion_review=review), [])
-        self.assertEqual(s['alarm_order_result'], 'pass')
-        self.assertEqual(s['slots'][2]['reviewed_last_confirmed_state'], 'filled')
-        self.assertEqual(s['slots'][2]['last_confirmed_state'], 'empty')
-        self.assertEqual(events, original)
-        # A real reversal just before the moving boundary remains an alarm.
-        events[-1]['time_upper'] = 39.99
-        alarms = group_operation_alarms(s, events, {}, 41.,
-            close_reason='observed_group_rotation', motion_review=review)
-        self.assertTrue(any(a.get('reason') == 'unexpected_action' for a in alarms))
-
     def test_intermittent_moving_pair_confirms_motion_without_bridging_a_stop(self):
         review = stationary_review()
         for now, shift in ((32.9, 12), (33., None), (33.1, 25)):
@@ -99,6 +74,57 @@ class EntryAlarmTests(unittest.TestCase):
         alarms = group_operation_alarms(s, events, {}, 41., close_reason='hatch_closed', motion_review=review)
         self.assertEqual(alarms[0]['type'], 'group_incomplete_alarm')
         self.assertNotIn('reviewed_last_confirmed_state', s['slots'][2])
+
+    def test_complete_history_supplies_baseline_when_real_operation_missed_stop_window(self):
+        s = snapshot()
+        s['slots'][0]['last_confirmed_state'] = 'filled'
+        operations = [event(i, 'unload', 34.+j) for j, i in enumerate((4,2,1,3))]
+        reverse = event(1, 'load', 40.)
+        events = [*operations, reverse]
+        raw = deepcopy(events)
+        review = stationary_review()
+        review.groups[('unload',2)]['ranges'] = [dict(start=34., end=35.5), dict(start=36.5, end=39.)]
+        alarms = group_operation_alarms(s, events, {}, 41., close_reason='observed_roi_exit',
+            motion_review=review, expected_sequence=[4,2,1,3])
+        self.assertEqual(alarms, [])
+        self.assertEqual(s['slots'][0]['reviewed_last_confirmed_state'], 'empty')
+        self.assertEqual(s['slots'][0]['last_confirmed_state'], 'filled')
+        self.assertEqual(s['alarm_order_result'], 'pass')
+        self.assertEqual(events, raw)
+
+    def test_complete_history_cannot_override_stationary_reverse(self):
+        s = snapshot()
+        s['slots'][0]['last_confirmed_state'] = 'filled'
+        events = [event(i, 'unload', 34.+j) for j, i in enumerate((4,2,1,3))]
+        events.append(event(1, 'load', 40.))
+        review = stationary_review()
+        alarms = group_operation_alarms(s, events, {}, 41., close_reason='observed_roi_exit',
+            motion_review=review, expected_sequence=[4,2,1,3])
+        self.assertIn('group_incomplete_alarm', [a['type'] for a in alarms])
+        self.assertIn('slot_order_alarm', [a['type'] for a in alarms])
+        self.assertNotIn('reviewed_last_confirmed_state', s['slots'][0])
+
+    def test_unverified_history_does_not_supply_completion_baseline(self):
+        for defect in ('missing_slot', 'duplicate_slot', 'wrong_sequence', 'unconfirmed'):
+            with self.subTest(defect=defect):
+                s = snapshot()
+                s['slots'][0]['last_confirmed_state'] = 'filled'
+                events = [event(i, 'unload', 34.+j) for j, i in enumerate((4,2,1,3))]
+                if defect == 'missing_slot':
+                    events.pop()
+                elif defect == 'duplicate_slot':
+                    events.append(event(1, 'unload', 38.))
+                elif defect == 'wrong_sequence':
+                    events[0]['slot_id'], events[1]['slot_id'] = events[1]['slot_id'], events[0]['slot_id']
+                else:
+                    events[2]['confirmed_at'] = None
+                events.append(event(1, 'load', 40.))
+                review = stationary_review()
+                review.groups[('unload',2)]['ranges'] = [dict(start=37., end=37.5)]
+                alarms = group_operation_alarms(s, events, {}, 41., close_reason='observed_roi_exit',
+                    motion_review=review, expected_sequence=[4,2,1,3])
+                self.assertIn('group_incomplete_alarm', [a['type'] for a in alarms])
+                self.assertNotIn('reviewed_last_confirmed_state', s['slots'][0])
 
     def test_video11_initial_reverse_is_baseline_without_changing_raw_events(self):
         s = snapshot()

@@ -7,6 +7,52 @@ import numpy as np
 from industrial_inspection.tools.slot_group_tracker import sort_events_by_time_upper, slot_event_order_result
 
 
+def g1_unload_expected_sequence(events, clockwise=(1, 3, 4, 2)):
+    """Use G1's earliest confirmed action time, including late backfilled events."""
+    confirmed = sort_events_by_time_upper(e for e in events
+        if e.get('action') == 'unload' and e.get('expected_action')
+        and e.get('confirmed_at') is not None and e.get('time_upper') is not None)
+    if not confirmed:
+        return None
+    first = {e['slot_id'] for e in confirmed if e['time_upper'] == confirmed[0]['time_upper']}
+    if len(first) != 1:
+        return None
+    slot = next(iter(first))
+    cycle = list(clockwise)
+    if slot not in cycle:
+        return None
+    index = cycle.index(slot)
+    return cycle[index:]+cycle[:index]
+
+
+def g1_unload_origin_reference(events, clockwise=(1, 3, 4, 2), *, closed=False, pending=False):
+    """Keep the origin provisional until G1 closes and its evidence review ends."""
+    expected = g1_unload_expected_sequence(events, clockwise)
+    return {'source': 'g1_first_confirmed_unload', 'time_basis': 'time_upper',
+            'expected_slot_sequence': expected,
+            'status': ('unavailable' if expected is None else
+                       'finalized' if closed and not pending else 'provisional')}
+
+
+def reconcile_g1_origin_alarm(alarms, phase, group_id, current_alarms, now):
+    """Retract only an obsolete origin mismatch; preserve all other alarm types."""
+    key = (phase, group_id, 'slot_sequence_mismatch_alarm')
+    previous = alarms.get(key)
+    if previous is None:
+        return []
+    current = next((alarm for alarm in current_alarms if alarm['type'] == key[2]), None)
+    if current is not None and all(previous.get(field) == current.get(field)
+                                   for field in ('expected_slot_sequence', 'slot_sequence')):
+        return []
+    alarms.pop(key)
+    previous.update(retracted=True, retracted_at=float(now))
+    return [{'type': 'slot_sequence_mismatch_retracted', 'at': float(now),
+             'phase': phase, 'group_id': group_id, 'reason': 'g1_origin_or_group_events_revised',
+             'original_alarm_at': previous['at'],
+             'previous_expected_slot_sequence': previous.get('expected_slot_sequence'),
+             'previous_slot_sequence': previous.get('slot_sequence')}]
+
+
 class SlotMotionAlarmReview:
     def __init__(self):
         self.groups = {}
@@ -89,8 +135,7 @@ class SlotMotionAlarmReview:
         retained, ignored = [], []
         for event in events:
             at = event.get('time_upper', event.get('confirmed_at'))
-            # end is the first moving frame, not the last stationary frame.
-            valid = any(r['start']-1e-6 <= at and (r['end'] is None or at < r['end']-1e-6)
+            valid = any(r['start']-1e-6 <= at and (r['end'] is None or at <= r['end']+1e-6)
                         for r in record['ranges'])
             if valid:
                 retained.append(event)
@@ -124,7 +169,7 @@ def final_loading_alarm(report, now):
 
 
 def group_operation_alarms(snapshot, events, numbering, now, *, close_reason=None,
-                           clockwise=(1, 3, 4, 2), motion_review=None):
+                           clockwise=(1, 3, 4, 2), motion_review=None, expected_sequence=None):
     phase, group_id = snapshot["phase"], snapshot["group_id"]
     action = "下料" if phase == "unload" else "上料"
     formal = snapshot["slot_numbering_status"] == "final"
@@ -145,18 +190,34 @@ def group_operation_alarms(snapshot, events, numbering, now, *, close_reason=Non
     ignored_keys = {(e['slot_id'], e['action'], e.get('time_upper')) for e in ignored_motion}
     ranges = (motion_review.groups.get((phase, group_id), {}).get('ranges', [])
               if motion_review is not None else [])
+    confirmed_operations = sort_events_by_time_upper(e for e in events
+        if e.get('expected_action') and e.get('action') == phase
+        and e.get('to') == target and e.get('confirmed_at') is not None)
+    completed_sequence = [e['slot_id'] for e in confirmed_operations]
+    complete_history = (formal and len(completed_sequence) == 4
+        and set(completed_sequence) == {1, 2, 3, 4}
+        and slot_event_order_result(confirmed_operations, tuple(clockwise)) == 'pass'
+        and (expected_sequence is None or completed_sequence == list(expected_sequence)))
+    # The stop window may miss real early operations. Complete, valid records
+    # establish order as well as coverage, unless a stationary reversal remains.
+    if complete_history and not any(not e.get('expected_action') for e in effective_events):
+        result = 'pass'
+        snapshot['alarm_order_result'] = result
     for slot in snapshot['slots']:
         slot.pop('reviewed_last_confirmed_state', None)
         slot.pop('completion_review_reason', None)
         history = [e for e in sort_events_by_time_upper(events) if e['slot_id'] == slot['slot_id']]
         accepted = [e for e in effective_events if e['slot_id'] == slot['slot_id']]
-        if not history or not accepted:
+        if not history:
             continue
-        latest, baseline = history[-1], accepted[-1]
+        latest = history[-1]
+        baseline = accepted[-1] if accepted else next((e for e in confirmed_operations
+            if complete_history and e['slot_id'] == slot['slot_id']), None)
+        if baseline is None:
+            continue
         seen_at = slot.get('last_seen_at')
         stationary_observation = (seen_at is not None and slot.get('last_confirmed_state') == latest.get('to')
-            and any(r['start']-1e-6 <= seen_at and (r['end'] is None or seen_at < r['end']-1e-6)
-                    for r in ranges))
+            and any(r['start'] <= seen_at and (r['end'] is None or seen_at <= r['end']) for r in ranges))
         if ((latest['slot_id'], latest['action'], latest.get('time_upper')) in ignored_keys
                 and not latest.get('expected_action') and baseline.get('expected_action')
                 and baseline.get('to') == target and not stationary_observation):
@@ -227,4 +288,20 @@ def group_operation_alarms(snapshot, events, numbering, now, *, close_reason=Non
                 "slot_sequence": sequence, "continuous_sequence": continuous,
                 "headline": headline, "message": (f"{headline}：{detail}\n原槽号顺序 {original}"
                                                     f"\n跨组顺时针编号顺序 {numbered}")})
+        elif (expected_sequence is not None
+                and len(expected_sequence) == 4 and set(expected_sequence) == {1, 2, 3, 4}
+                and len(operations) == 4 and len(operated) == 4
+                and len({e.get('time_upper') for e in operations}) == 4):
+            # 完整组关闭后核对G1确定的统一起点；环序合法仍可能循环错位。
+            sequence = [event['slot_id'] for event in operations]
+            if sequence != list(expected_sequence):
+                expected = ' → '.join(f'S{i}' for i in expected_sequence)
+                actual = ' → '.join(f'S{i}' for i in sequence)
+                headline = f'报警 G{group_id} {action}顺序与G1起点不一致'
+                alarms.append({**identity, 'type': 'slot_sequence_mismatch_alarm',
+                    'reason': 'g1_start_sequence_mismatch', 'close_reason': close_reason,
+                    'expected_slot_sequence': list(expected_sequence), 'slot_sequence': sequence,
+                    'continuous_sequence': [numbering.get(i) for i in sequence],
+                    'headline': headline,
+                    'message': f'{headline}\n统一期望原槽号顺序 {expected}\n实际{action}原槽号顺序 {actual}'})
     return alarms

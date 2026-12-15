@@ -18,7 +18,11 @@ def quarantined_display_ids(snapshot):
 
 def draw_independent_track_states(frame, snapshot, roi_contour, *, radius):
     """Show current confirmed visual states without assigning group/slot numbers."""
-    mapped = {slot.get('byte_track_id') for slot in snapshot.get('slots', [])}
+    # 临时槽的组观察可能暂停，已确认的当前BT状态仍由独立层绘制。
+    # 正式槽及接触推断的点继续由原组状态绘制，避免替换其状态语义。
+    mapped = {slot.get('byte_track_id') for slot in snapshot.get('slots', [])
+              if snapshot.get('slot_numbering_status') != 'provisional'
+              or slot.get('confirmation_source') == 'hand_contact'}
     quarantined = quarantined_display_ids(snapshot)
     owners = {(None, None), (snapshot.get('phase'), snapshot.get('group_id'))}
     if snapshot.get('pending_group_id') is not None:

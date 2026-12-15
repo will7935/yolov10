@@ -15,8 +15,9 @@ POINTS = np.array([[100, 100], [100, 200], [200, 100], [200, 200]], dtype=float)
 
 def calibration():
     return SlotPerspectiveNumbering({"image_size": [400, 400], "homography": np.eye(3).tolist(),
-        "unload_to_load_clockwise_degrees": 0., "angle_tolerance_degrees": 25.,
-        "maximum_error_ratio": .45}, (400, 400))
+        "unload_to_load_clockwise_degrees": 0.}, (400, 400),
+        matching_config={"same_pose_mode": {"enabled": False,
+            "angle_tolerance_degrees": 10., "maximum_error_ratio": .1}})
 
 
 def objects(shift=(0, 0)):
@@ -151,8 +152,8 @@ class TwoPointNumberingTests(unittest.TestCase):
 
     def test_multiple_compatible_correspondences_remain_unnumbered(self):
         m = SlotPerspectiveNumbering({"image_size": [400, 400], "homography": np.eye(3).tolist(),
-            "unload_to_load_clockwise_degrees": 25., "angle_tolerance_degrees": 44.,
-            "maximum_error_ratio": .95}, (400, 400))
+            "unload_to_load_clockwise_degrees": 25.}, (400, 400),
+            matching_config={"angle_tolerance_degrees": 44., "maximum_error_ratio": .95})
         reference = np.array([[100., 100.], [100., 200.], [170., 130.], [170., 230.]])
         roles, info = m.match_pair(reference, POINTS, np.array([1., 0.]), ROI)
         self.assertIsNone(roles)

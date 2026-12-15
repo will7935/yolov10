@@ -20,6 +20,16 @@ def summary(current,closed=(),processed=10,status='end_of_stream'):
 
 
 class GroupProcessReportTests(unittest.TestCase):
+    def test_report_uses_reviewed_order_and_completion_without_changing_raw_evidence(self):
+        current=snapshot(3,(4,2,1,3),states=('filled','empty','empty','empty'),order='fail')
+        current['alarm_order_result']='pass'
+        current['slots'][0]['reviewed_last_confirmed_state']='empty'
+        report=predict.build_process_report(summary(current))
+        self.assertEqual(report['matrix'][2],[1,1,1,1])
+        self.assertEqual(report['groups'][2]['order_result'],'pass')
+        self.assertEqual(current['order_result'],'fail')
+        self.assertEqual(current['slots'][0]['last_confirmed_state'],'filled')
+
     def test_partial_current_group_and_unseen_groups_have_distinct_matrix_cells(self):
         first=snapshot(1,(2,1,3,4),order='pass')
         second=snapshot(2,(2,1),states=('empty','empty','filled','unknown'))

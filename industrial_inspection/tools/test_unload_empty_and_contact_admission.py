@@ -18,6 +18,69 @@ class UnloadEmptyAndContactTests(unittest.TestCase):
             tracker.update(objects,now)
         return objects
 
+    def test_first_unload_full_baseline_confirms_on_third_frame(self):
+        tracker = self.tracker(empty_frames=8)
+        objects = [detection(i, 'filled', track_id=i) for i in (1, 2, 3, 4)]
+        for now in (0., .05):
+            tracker.update(objects, now)
+            self.assertEqual(tracker.slots[0].confirmed, 'unknown')
+        tracker.update(objects, .1)
+        self.assertEqual(tracker.slots[0].confirmed, 'filled')
+        self.assertFalse(tracker.events)
+        self.assertEqual(tracker.minimum_frames, 4)
+        self.assertEqual(tracker.visual_confirmation_frames('empty', 'filled'), 8)
+
+    def test_independent_track_uses_the_observation_phase_for_initial_full_baseline(self):
+        # The store's rules may be from a loading tracker while an unowned
+        # observation explicitly belongs to unloading (and vice versa).
+        roi = np.float32([[0, 0], [300, 0], [300, 300], [0, 300]])
+        for rules_phase, observation_phase, required in (('load', 'unload', 3), ('unload', 'load', 4)):
+            with self.subTest(phase=observation_phase):
+                tracker = self.tracker(rules_phase)
+                store = SlotTrackStateStore(tracker, roi)
+                for frame in range(required-1):
+                    store.observe([detection(1, 'filled', track_id=1)], frame*.05,
+                                  phase=observation_phase)
+                    self.assertEqual(store.tracks[1]['state'].confirmed, 'unknown')
+                store.observe([detection(1, 'filled', track_id=1)], (required-1)*.05,
+                              phase=observation_phase)
+                self.assertEqual(store.tracks[1]['state'].confirmed, 'filled')
+                self.assertFalse(store.tracks[1]['events'])
+
+    def test_loading_and_initial_empty_still_need_four_frames(self):
+        for phase, observation in (('load', 'filled'), ('unload', 'empty')):
+            with self.subTest(phase=phase, observation=observation):
+                tracker = self.tracker(phase)
+                objects = [detection(i, observation, track_id=i) for i in (1, 2, 3, 4)]
+                for frame in range(3):
+                    tracker.update(objects, frame*.05)
+                self.assertEqual(tracker.slots[0].confirmed, 'unknown')
+                tracker.update(objects, .15)
+                self.assertEqual(tracker.slots[0].confirmed, observation)
+        self.assertEqual(self.tracker().visual_confirmation_frames('filled', 'empty'), 4)
+
+    def test_video28_three_frame_full_burst_survives_gap_then_requires_eight_empty(self):
+        tracker = self.tracker(empty_frames=8)
+        filled = [detection(i, 'filled', track_id=i) for i in (1, 2, 3, 4)]
+        for now, seen in ((178.884999, True), (178.938863, False),
+                          (178.992728, True), (179.046593, True), (179.100458, True),
+                          (179.154323, False), (179.369782, True), (179.423647, True),
+                          (179.477511, False), (180.285483, False)):
+            tracker.update(filled if seen else filled[1:], now)
+        self.assertEqual(tracker.slots[0].confirmed, 'filled')
+        empty = [detection(1, 'empty', track_id=1), *filled[1:]]
+        for frame in range(7):
+            tracker.update(empty, 180.339348+frame/18.565)
+            self.assertFalse(tracker.events)
+        tracker.update(empty, 180.339348+7/18.565)
+        self.assertEqual(len(tracker.events), 1)
+        self.assertEqual(tracker.events[0]['action'], 'unload')
+        self.assertAlmostEqual(tracker.events[0]['time_upper'], 180.339348)
+
+    def test_initial_full_rule_does_not_raise_a_smaller_explicit_threshold(self):
+        tracker = SlotGroupTracker(CENTERS, minimum_frames=2)
+        self.assertEqual(tracker.visual_confirmation_frames('filled', 'unknown'), 2)
+
     def test_five_empty_frames_preserve_full_and_six_confirm_empty(self):
         tracker=self.tracker()
         objects=self.filled_baseline(tracker)

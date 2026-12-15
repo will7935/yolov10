@@ -1,8 +1,9 @@
 """核验已有批量检测报告，不加载模型，也不重新处理视频。
 
-直接运行默认汇总 I:/youyan/test_dataset/9-23测试视频。
+直接运行默认汇总 E:/youyan/test_dataset/9-24测试视频。
 --results-dir 可换结果目录；--output-dir 可换汇总目录。
-默认缺少工序/整组时标记待复核，不自行假定视频本应包含该操作。
+默认仅有下料记录时按仅下料核验；出现任何上料记录后要求完整上下料。
+缺少整组、未完整处理或存在报警时仍需复核。
 确认全批都有完整上下料时传 --expected-phases both。
 --expectations JSON 可按视频文件名覆盖，例如：
 {"camera_B_20260923_011428.avi": "unload", "sample.part.avi": "ignore"}
@@ -18,7 +19,7 @@ from datetime import datetime
 from pathlib import Path
 
 
-DEFAULT_RESULTS_DIR = Path(r"E:\youyan\test_dataset\9-24测试视频")
+DEFAULT_RESULTS_DIR = Path(r"E:\youyan\test_dataset\9-23测试视频3")
 PHASE_LABELS = {"unload": "下料", "load": "上料"}
 EXPECTATIONS = {"auto": ("unload", "load"), "both": ("unload", "load"),
                 "unload": ("unload",), "load": ("load",), "ignore": ()}
@@ -61,8 +62,16 @@ def discover_jobs(root):
     return sorted(jobs.values(), key=lambda item: str(item["result_dir"]).casefold())
 
 
-def check_sequences(reports, expected="auto", group_count=5):
+def has_phase_activity(report):
+    return any(group.get("observed") or group.get("sequence") or group.get("completed")
+               or any(group.get("slot_completed") or []) for group in report.get("groups", []))
+
+
+def check_sequences(reports, expected="auto", group_count=5, *, load_observed=False):
     phases = EXPECTATIONS[expected]
+    if (expected == "auto" and has_phase_activity(reports.get("unload", {}))
+            and not (load_observed or has_phase_activity(reports.get("load", {})))):
+        phases = ("unload",)
     indexed = {}
     global_issues = []
     for phase in phases:
@@ -91,6 +100,8 @@ def check_sequences(reports, expected="auto", group_count=5):
                 issues.append(f"{label}漏槽、重复槽或槽号无效")
             if not group.get("completed"):
                 issues.append(f"{label}未完成")
+            if phases == ("unload",) and group.get("order_result") == "fail":
+                issues.append(f"{label}顺序核验未通过")
             slots = group.get("slot_completed")
             if slots is not None and (len(slots) != 4 or not all(slots)):
                 issues.append(f"{label}完成矩阵未满4/4")
@@ -104,7 +115,7 @@ def check_sequences(reports, expected="auto", group_count=5):
                         "issues": issues, "review_reasons": uncertain})
     status = ("异常" if global_issues or any(g["issues"] for g in details) else
               "无法完整核验" if any(g["review_reasons"] for g in details) else "通过")
-    return {"status": status, "groups": details, "issues": global_issues}
+    return {"status": status, "groups": details, "issues": global_issues, "phases": list(phases)}
 
 
 def evaluate_job(job, expected="auto", group_count=5):
@@ -134,8 +145,15 @@ def evaluate_job(job, expected="auto", group_count=5):
             raise ValueError("缺少结构化工序报告")
         result["end_status"] = summary.get("status", "unknown")
         result["weights"] = summary.get("weights", "")
-        check = check_sequences(reports, expected, group_count)
-        result.update(sequence_status=check["status"], groups=check["groups"])
+        fullness = summary.get("loading_fullness_report")
+        if fullness is None and (folder / "loading_fullness_report.json").exists():
+            fullness = read_json(folder / "loading_fullness_report.json")
+        load_observed = (any(event.get("phase") == "load" for event in summary.get("events", []))
+                         or bool(fullness and (has_phase_activity(fullness)
+                                               or fullness.get("confirmed_filled_count", 0))))
+        check = check_sequences(reports, expected, group_count, load_observed=load_observed)
+        result.update(sequence_status=check["status"], groups=check["groups"],
+                      evaluated_phases=check["phases"])
         result["issues"].extend(check["issues"])
         for phase in PHASE_LABELS:
             result[phase + "_completed"] = sum(
@@ -150,10 +168,7 @@ def evaluate_job(job, expected="auto", group_count=5):
         result["alarms"], result["alarm_count"] = alarms, len(alarms)
         if alarms:
             result["review_reasons"].append(f"有{len(alarms)}条流程报警，需复核真伪")
-        fullness = summary.get("loading_fullness_report")
-        if fullness is None and (folder / "loading_fullness_report.json").exists():
-            fullness = read_json(folder / "loading_fullness_report.json")
-        if fullness and "load" in EXPECTATIONS[expected]:
+        if fullness and "load" in check["phases"]:
             result["filled_count"] = fullness.get("confirmed_filled_count")
             result["required_count"] = fullness.get("required_slot_count")
             if fullness.get("started") and fullness.get("finalized") and not fullness.get("all_filled"):
@@ -217,9 +232,10 @@ def write_outputs(output, root, records, group_count):
                for r in records for g in r["groups"]])
     lines = ["批量视频流程报告核验汇总", f"结果目录：{root}", f"视频数：{len(records)}",
              "；".join(f"{label} {counts[label]}" for label in RESULT_LABELS),
-             "通过标准：预期组均完整、每组S1–S4各一次、上下料原槽号顺序完全相同，且无待复核项。",
+             "通过标准：预期组均完整、每组S1–S4各一次；完整上下料要求原槽号顺序完全相同，且无待复核项。",
              "仅依据已有报告判断一致性，不代表对照人工真值的检测准确率。",
-             "auto模式下未识别到的工序/整组需人工确认；可用--expectations声明仅下料、仅上料或忽略。", ""]
+             "auto模式下仅有下料记录时按仅下料核验；出现上料记录后检查完整上下料。缺少整组仍需复核。",
+             "可用--expected-phases both强制要求完整上下料，或用--expectations逐视频配置。", ""]
     for r in records:
         filled = (f"{r['filled_count']}/{r['required_count']}" if r["filled_count"] is not None else "未提供")
         lines.extend([f"[{r['status']}] {r['video']}",
@@ -265,7 +281,8 @@ def main(argv=None):
     output = (args.output_dir or root / "evaluation_summary").expanduser().resolve()
     counts = write_outputs(output, root, records, args.groups)
     for r in records:
-        print(f"[{r['status']}] {r['video']}：顺序{r['sequence_status']}；"
+        scope = "仅下料；" if r.get("evaluated_phases") == ["unload"] else ""
+        print(f"[{r['status']}] {r['video']}：{scope}顺序{r['sequence_status']}；"
               f"下料{r['unload_completed']}/{args.groups}组，上料{r['load_completed']}/{args.groups}组；报警{r['alarm_count']}条")
         for reason in all_reasons(r):
             print(f"  {reason}")

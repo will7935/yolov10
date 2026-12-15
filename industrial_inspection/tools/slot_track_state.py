@@ -159,6 +159,7 @@ class SlotTrackStateStore:
         self.closed = set()
         self.rejected = {}
         self.reidentification_enabled = bool(reidentification_enabled)
+        self.visit_continuity_enabled = False
         self.reidentification_max_gap_seconds = float(reidentification_max_gap_seconds)
         self.reidentification_max_distance_px = float(reidentification_max_distance_px)
         self.aliases = {}
@@ -198,7 +199,12 @@ class SlotTrackStateStore:
             if (record is not None and record['owner'] in self.closed and inside
                     and now-record['last_inside'] > self.rules.lost_seconds
                     and (reentry_allowed is None or reentry_allowed(obj['center']))):
-                record = None
+                if self.visit_continuity_enabled:
+                    self.split_reused_id(track_id,record,record.get('slot_id') or 0,now,now,
+                                         method='closed_track_new_observation_visit')
+                    record=self.tracks[track_id]
+                else:
+                    record = None
             if record is None:
                 record = dict(state=SlotState(0), previous=SlotState(0), events=[],
                               imported=set(), owner=None, slot_id=None,
@@ -425,6 +431,25 @@ class SlotTrackStateStore:
         if slot_id is not None:
             record['slot_id'] = slot_id
             self._try_reidentify(record, int(track_id), identity, int(slot_id), center, now)
+        return True
+
+    def continue_observation(self, old_id, new_id, identity, now, *, slot_id=None):
+        """A geometry-verified ID change does not create another logical slot."""
+        old,new=self.tracks.get(old_id),self.tracks.get(new_id)
+        if (not self.reidentification_enabled or old is None or new is None
+                or old_id in self._seen_this_frame or identity in self.closed
+                or old['owner'] not in (None,identity) or new['owner'] not in (None,identity)
+                or not 0<now-old['last_seen']<=self.reidentification_max_gap_seconds
+                or new.get('reidentified_from_track_id') is not None
+                or (slot_id is not None and old.get('slot_id') not in (None,slot_id))):
+            return False
+        logical_id=int(old.get('logical_track_id') or old_id)
+        new.update(logical_track_id=logical_id,reidentified_from_track_id=old_id,
+                   reid_gap_seconds=round(now-old['last_seen'],6),reid_method='same_visit_slot_geometry')
+        self.aliases[new_id]=logical_id
+        self.reidentification_events.append(dict(track_id=new_id,logical_track_id=logical_id,
+            reidentified_from_track_id=old_id,group_id=identity[1],phase=identity[0],slot_id=slot_id,
+            gap_seconds=new['reid_gap_seconds'],method='same_visit_slot_geometry',at=now))
         return True
 
     def _try_reidentify(self, record, track_id, identity, slot_id, center, now):

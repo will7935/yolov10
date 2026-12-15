@@ -28,35 +28,16 @@ from industrial_inspection.tools.detection_display import draw_detection_legend,
 # 用户配置：在这里修改，然后在 PyCharm / VS Code 中直接运行此文件。
 # Windows 路径请保留 r 前缀，避免反斜杠被解释为转义字符。
 # =============================================================================
-SOURCE_VIDEO = Path(r"I:\德州有研视频数据集\第二次数据\2026-09-23\event_20260923_153935\camera_B_20260923_153935.avi")
-# I:\youyan\test_dataset\测试视频1\camera_B_20260924_021033.avi
-# I:\youyan\test_dataset\测试视频2\camera_B_20260923_143845.avi
-# I:\youyan\test_dataset\测试视频3\camera_B_20260924_013432.avi
-# I:\youyan\test_dataset\测试视频4\camera_B_20260924_015247.avi
-# I:\youyan\test_dataset\测试视频5\camera_B_20260924_022902.avi
-# I:\youyan\test_dataset\测试视频6\camera_B_20260924_024720.avi
-# I:\youyan\test_dataset\测试视频7\camera_B_20260924_052446.avi
-# I:\youyan\test_dataset\测试视频8\camera_B_20260924_054543.avi
-# I:\youyan\test_dataset\测试视频9\camera_B_20260924_060103.avi
-# I:\youyan\test_dataset\测试视频10\camera_B_20260924_062208.avi
-# I:\youyan\test_dataset\测试视频11\camera_B_20260924_064032.avi
-# I:\youyan\test_dataset\测试视频12\camera_B_20260924_065915.avi
-# I:\youyan\test_dataset\测试视频13\camera_B_20260924_071629.avi
-# I:\youyan\test_dataset\测试视频14\camera_B_20260924_085126.avi
-# I:\youyan\test_dataset\测试视频15\camera_B_20260924_090636.avi
-# I:\youyan\test_dataset\测试视频16\camera_B_20260924_101647.avi
-# I:\youyan\test_dataset\测试视频17\camera_B_20260924_100132.avi
-# I:\youyan\test_dataset\测试视频18\camera_B_20260924_152229.avi
-# I:\youyan\test_dataset\测试视频19\camera_B_20260924_110153.avi
-# I:\youyan\test_dataset\测试视频20\camera_B_20260924_135209.avi
-# I:\youyan\test_dataset\测试视频21\camera_B_20260924_141430.avi
-# I:\youyan\test_dataset\测试视频22\camera_B_20260924_142930.avi
-# I:\youyan\test_dataset\测试视频23\camera_B_20260924_144607.avi
-# I:\youyan\test_dataset\测试视频24\camera_B_20260924_162510.avi
-# I:\youyan\test_dataset\测试视频25\camera_B_20260924_153729.avi
-# I:\youyan\test_dataset\测试视频26\camera_B_20260924_161009.avi
-# I:\youyan\test_dataset\测试视频27\camera_B_20260924_011556.avi
+SOURCE_VIDEO = Path(r"I:\youyan\test_dataset\9-24\测试视频16\camera_B_20260924_101647.avi")
+# I:\youyan\test_dataset\测试视频28\camera_B_20260925_020003.avi
+# I:\youyan\test_dataset\测试视频29\camera_B_20260925_021503.avi
+# I:\youyan\test_dataset\测试视频30\camera_B_20260925_052618.avi
+# I:\youyan\test_dataset\测试视频31\camera_B_20260925_062054.avi
+# I:\youyan\test_dataset\测试视频32\camera_B_20260925_063912.avi
+# I:\youyan\test_dataset\测试视频33\camera_B_20260925_065658.avi
 # I:\youyan\test_dataset\四框复用混组\camera_B_20260923_103848.avi
+# I:\youyan\test_dataset\9-24\测试视频20\camera_B_20260924_135209.avi
+# I:\youyan\test_dataset\9-24\测试视频16\camera_B_20260924_101647.avi
 MODEL_WEIGHTS = Path(r"C:\Users\win10\xanylabeling_data\trainer\ultralytics\runs\detect\exp3.5\weights\best.pt")
 
 # 每次在此目录内新建“视频名_时间”文件夹，可重复运行而不覆盖结果。

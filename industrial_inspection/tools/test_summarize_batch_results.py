@@ -37,12 +37,33 @@ class SequenceTests(unittest.TestCase):
     def test_duplicate_slot_fails_even_with_full_completion_matrix(self):
         self.assertEqual(check_sequences(reports((3, 3, 2, 1)))["status"], "异常")
 
-    def test_missing_load_requires_review_without_ground_truth(self):
+    def test_unload_only_passes_in_auto_but_explicit_both_still_requires_load(self):
         r = reports()
         del r["load"]
-        self.assertEqual(check_sequences(r)["status"], "无法完整核验")
+        self.assertEqual(check_sequences(r)["status"], "通过")
+        self.assertEqual(check_sequences(r)["phases"], ["unload"])
         self.assertEqual(check_sequences(r, "both")["status"], "异常")
         self.assertEqual(check_sequences(r, "unload")["status"], "通过")
+
+    def test_unobserved_loading_placeholders_do_not_require_loading(self):
+        r = reports()
+        for group in r["load"]["groups"]:
+            group.update(observed=False, completed=False, slot_completed=[0]*4, sequence=[])
+        self.assertEqual(check_sequences(r)["status"], "通过")
+
+    def test_partial_loading_is_not_downgraded_to_unload_only(self):
+        r = reports()
+        r["load"]["groups"] = r["load"]["groups"][:1]
+        self.assertEqual(check_sequences(r)["status"], "无法完整核验")
+        self.assertEqual(check_sequences(r)["phases"], ["unload", "load"])
+
+    def test_unload_only_with_wrong_order_or_missing_group_cannot_pass(self):
+        r = {"unload": reports()["unload"]}
+        r["unload"]["groups"][0]["order_result"] = "fail"
+        self.assertEqual(check_sequences(r)["status"], "异常")
+        r["unload"]["groups"][0]["order_result"] = "pass"
+        r["unload"]["groups"].pop()
+        self.assertEqual(check_sequences(r)["status"], "无法完整核验")
 
     def test_missing_fifth_group_is_not_silently_ignored(self):
         r = reports()
@@ -90,9 +111,41 @@ class ReportTests(unittest.TestCase):
         s["loading_fullness_report"].update(all_filled=False, confirmed_filled_count=0,
                                             groups=[dict(observed=False, all_filled=False)])
         self.save(s)
-        self.assertEqual(evaluate_job(self.job)["status"], "待复核")
+        self.assertEqual(evaluate_job(self.job)["status"], "通过")
+        self.assertEqual(evaluate_job(self.job)["evaluated_phases"], ["unload"])
         self.assertEqual(evaluate_job(self.job, "both")["status"], "异常")
         self.assertEqual(evaluate_job(self.job, "unload")["status"], "通过")
+
+    def test_loading_evidence_outside_phase_report_prevents_unload_only_pass(self):
+        for evidence in ("event", "fullness"):
+            with self.subTest(evidence=evidence):
+                s = summary()
+                del s["group_process_reports"]["load"]
+                s["loading_fullness_report"] = {"started": True, "finalized": True,
+                    "all_filled": False, "confirmed_filled_count": 0, "groups": []}
+                if evidence == "event":
+                    s["events"] = [{"phase": "load", "action": "load"}]
+                else:
+                    s["loading_fullness_report"]["groups"] = [dict(observed=True, all_filled=False)]
+                self.save(s)
+                result = evaluate_job(self.job)
+                self.assertNotEqual(result["status"], "通过")
+                self.assertEqual(result["evaluated_phases"], ["unload", "load"])
+
+    def test_unload_only_alarms_and_partial_processing_still_require_review(self):
+        s = summary()
+        del s["group_process_reports"]["load"]
+        s["loading_fullness_report"] = {"started": True, "finalized": False,
+                                      "confirmed_filled_count": 0, "groups": []}
+        self.save(s)
+        self.assertEqual(evaluate_job(self.job)["status"], "通过")
+        s["operation_alarms"] = [{"message": "下料异常"}]
+        self.save(s)
+        self.assertEqual(evaluate_job(self.job)["status"], "待复核")
+        s["operation_alarms"] = []
+        s["status"] = "frame_limit"
+        self.save(s)
+        self.assertEqual(evaluate_job(self.job)["status"], "待复核")
 
     def test_failed_video_without_result_directory_stays_in_summary(self):
         r = evaluate_job(dict(result_dir=self.root / "missing", video="failed.avi",

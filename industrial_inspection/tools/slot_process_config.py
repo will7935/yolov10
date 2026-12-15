@@ -34,18 +34,16 @@ HATCH_MISSING_OPEN_SECONDS = 5.0
 HATCH_STARTUP_NO_HANDLE_SECONDS = 2.0  # 从首个处理帧起，整个片头窗口无有效把手时启动槽位检测
 HATCH_REFERENCE_UPDATE_ALPHA = .05
 CLOCKWISE_ORDER = (1,3,4,2)    # 按实物确认后填写；允许从任意槽开始
-DISPLAY_ABSOLUTE_SLOT_NUMBERS = False  # True：显示1–20；False：每组显示S1–S4
 GROUP_TRACKING_ENABLED = True
 AUTO_GROUP_SWITCH = True      # 单点真实越界即切到下一组并逐点记录；False保持单组模式
+IDENTITY_HANDOFF_ENABLED = True # 身份接续与单次交接总开关；False恢复本次改动前的处理路径
 EXIT_CONFIRM_SECONDS = .1     # 仅多点换组模式使用；单点换组立即关闭旧组
 EXIT_BOUNDARY_MARGIN_PX = 4   # 边界内/外容差，避免中心在线上抖动被反复计数
 COMPLETED_EXIT_MARGIN_PX = 2  # 单点模式：四槽操作记录齐全、至少两个已绑定真实槽可靠可见时补充退出
 COMPLETED_EXIT_MIN_FRAMES = 2 # 补充退出须连续可靠观测；内侧4像素和1.2秒取证时限不变
 COMPLETED_EXIT_ENABLED = False # 暂停2像素补充退出，单独验证转动规则；原4像素退出保留
 ROTATION_EXIT_ENABLED = True  # 至少两个已绑定真实槽共同大幅运动可补充触发交接
-INDEPENDENT_TURN_ENABLED = False # 试验路径尚未通过换组验收，默认关闭；可通过trial_carrier_turns.py定向测试
-STOPPED_GROUP_SELECTION_ENABLED = True # 正式编号前独立复核停稳真实候选，可恢复被旧归属/隔离排除的组成员
-ROTATION_EXIT_MOTION_RATIO = .5 # 同ID、同空满类别累计位移至少达到正式编号时槽间距的一半
+ROTATION_EXIT_MOTION_RATIO = .5 # 普通转动及独立运动证据的累计位移门槛：正式槽间距的一半
 ROTATION_EXIT_CONFIRM_SECONDS = .1 # ROI内部：大幅共同运动后支撑槽短时停稳再交接
 ROTATION_EXIT_BOUNDARY_CONFIRM_SECONDS = .3 # 接近ROI边界时，给原4像素规则优先机会；转动补充不跨下料→上料工序
 EXIT_MIN_SLOTS = 1            # 任意一个已编号槽实际越出ROI即触发换组
@@ -83,14 +81,40 @@ LOAD_ENTRY_QUARTET_REVIEW_FRAMES = 3     # 窗口内一致的四实框映射次�
 S4_USE_PREVIOUS_GROUP_LAYOUTS = True  # 下料逐点换组时，优先采用一致的前组实测四槽布局推算S4
 # 所有视频共用俯视变换和相对转角；下料布局、G1上料模板由每次运行独立采集。None关闭。
 LOAD_NUMBERING_CALIBRATION_FILE = ROOT / "industrial_inspection" / "configs" / "slot_numbering_perspective.json"
+
+# 模板匹配阈值；JSON仅保存相机标定和上下料预期转角。改动后重新启动预测。
+TEMPLATE_SAME_PHASE_MAX_CENTER_SHIFT_RATIO = .5 # 整组中心偏移/参考模板最小槽距；None关闭
+TEMPLATE_SAME_PHASE_ANGLE_TOLERANCE_DEGREES = 25.0 # 相同工序期望0°，允许±此角度
+TEMPLATE_SAME_PHASE_MIN_SCALE = .5
+TEMPLATE_SAME_PHASE_MAX_SCALE = 2.0
+TEMPLATE_SAME_PHASE_MAX_ERROR_RATIO = .45 # 普通模板匹配：真实点RMS残差/拟合槽距
+TEMPLATE_TRIPLET_MAX_ERROR_RATIO = .1 # 两支撑点+被排除第三框：最大点残差/拟合槽距
+TEMPLATE_CROSS_PHASE_MAX_CENTER_SHIFT_RATIO = None # 跨上下料正常转位，默认不限制中心偏移
+TEMPLATE_CROSS_PHASE_ANGLE_TOLERANCE_DEGREES = 25.0 # 相对JSON标定转角的允许误差
+TEMPLATE_CROSS_PHASE_MIN_SCALE = .5
+TEMPLATE_CROSS_PHASE_MAX_SCALE = 2.0
+TEMPLATE_CROSS_PHASE_MAX_ERROR_RATIO = .45
+TEMPLATE_SAME_POSE_MODE_ENABLED = True # G1四个真实槽可确认上下料保持相同姿态的额外模式
+TEMPLATE_SAME_POSE_ANGLE_TOLERANCE_DEGREES = 10.0
+TEMPLATE_SAME_POSE_MAX_ERROR_RATIO = .1
 # G1下料在首个可信下料事件前只作为候选；若候选先离开ROI则自动释放，不占用G1。
 REQUIRE_FIRST_UNLOAD_EVENT_FOR_G1 = True
 
 
 # 槽位关联、空满状态确认
 MATCH_DISTANCE_RATIO = .46    # 匹配门限=最近两槽间距×此比例；放宽以容纳空/满框中心偏移，必须小于0.5
+PREDICTED_SLOT_BIND_MAX_DISTANCE_PX = 40.0 # 未编号预测槽首次接真实框：距最新预测点的固定原图像素阈值；超时不放宽
 CONFIRM_SECONDS = 0.0          # 槽位空/满状态不再设置时间门槛，只按MIN_CONFIRM_FRAMES确认
 MIN_CONFIRM_FRAMES = 4
+UNLOAD_INITIAL_FILLED_CONFIRM_FRAMES = 3  # 仅下料首次unknown→filled基线；通用状态及入组支持门槛仍用上项
+LOAD_POSITION_TEMPLATE_REVIEW_ENABLED = True  # 正式上料位置更新前复核可靠布局，连续两帧四实框可纠正串槽
+FORMAL_LOAD_TEMPLATE_PREDICTION_ENABLED = True # 正式编号后，用至少两个已知槽号真实框对齐模板补缺失槽
+FORMAL_LOAD_TEMPLATE_HOLD_SECONDS = .3 # 少于两个支撑时保留最近可靠预测的时长；超时不新增接触证据
+FORMAL_LOAD_TEMPLATE_MAX_SHIFT_PX = 40.0 # 相对本组正式布局，各槽预测位移上限
+FORMAL_LOAD_TEMPLATE_MAX_ROTATION_DEGREES = 15.0
+FORMAL_LOAD_TEMPLATE_MIN_SCALE = .8
+FORMAL_LOAD_TEMPLATE_MAX_SCALE = 1.2
+FORMAL_LOAD_TEMPLATE_FIT_ERROR_PX = 16.0 # 至少三点时的最大支撑残差；两点还须通过运动范围限制
 UNLOAD_EMPTY_CONFIRM_FRAMES = 8  # 下料已有满槽基线时，连续8帧视觉判空才确认；不改变初始状态和上料门槛
 VISUAL_REVERSAL_REVIEW_SECONDS = .5  # 同槽短时间内确认空满往返时撤销这对视觉变化
 ENTRY_MOTION_REVERSAL_REVIEW_SECONDS = 1.2  # 仅正式编号前、有共同运动证据的视觉下料候选
@@ -133,11 +157,15 @@ TWO_POINT_EXTENSION_MULTIPLIER = 1.5 # 双槽预测沿ROI上边向右外推，0�
 TWO_POINT_ORBIT_MATCHING_ENABLED = True # 所有视频统一：两实槽与下料布局、机心和共享标定唯一匹配，估计实际转角
 TWO_POINT_HAND_HOLD_SECONDS = .8     # 旧框等待新位置时可沿用；定位槽连续失联多久后清除，0关闭沿用
 ROTATION_INTERVALS = []       # 可选源视频秒数[(开始,结束),...]；期间跟踪位置、暂停空满确认
-SHOW_SLOT_TEXT = True         # 正式编号后在点旁标注S1-S4；初始化阶段在ByteTrack框上标状态
+SHOW_SLOT_TEXT = True         # 正式编号后标槽号；1–20或组内槽号由DISPLAY_ABSOLUTE_SLOT_NUMBERS控制
 SHOW_ALL_DETECTION_BOXES = True  # 显示审计下限以上的槽位真实检测框，不改变跟踪筛选
-SHOW_NON_SLOT_DETECTION_BOXES = True  # 显示手等非槽位类别的检测框
-# 工序状态面板的位置；可选top_left或top_right。
-STATUS_PANEL_POSITION = "top_right"
+DISPLAY_ABSOLUTE_SLOT_NUMBERS = False  # True：画面仅显示1–20槽号；False：显示组内槽号及状态
+SHOW_NON_SLOT_DETECTION_BOXES = True # 隐藏手、把手等非槽位检测框，仅影响显示
+SHOW_GRAY_DETECTION_BOXES = True    # 隐藏旧组、隔离、无ID及保留位置的灰框
+SHOW_DETECTION_LABELS = True        # 隐藏BT ID、类别、置信度及预测框说明；槽号由SHOW_SLOT_TEXT控制
+SHOW_DIAGNOSTIC_OVERLAYS = True     # 隐藏机心十字、预测空心点及接触/身份诊断文字，保留实心状态点
+# 工序状态面板的位置；None隐藏，可选top_left或top_right。
+STATUS_PANEL_POSITION = None
 
 # ByteTrack轨迹、置信度平滑与重新识别
 BYTE_TRACK_SLOTS_ENABLED = True     # 用ByteTrack跟踪空槽/满槽框，并映射到正式S号
@@ -149,6 +177,36 @@ TRACK_CONFIDENCE_PREASSOCIATION_IOU = .30  # 预关联只用于找历史，不�
 REIDENTIFICATION_ENABLED = True
 REIDENTIFICATION_MAX_GAP_SECONDS = 15.0
 REIDENTIFICATION_MAX_DISTANCE_PX = 40.0
+
+
+def template_matching_config(namespace=None):
+    """统一构造匹配器参数；namespace兼容入口对配置常量的覆盖。"""
+    def value(name):
+        return (namespace or {}).get(name, globals()[name])
+
+    def limits(prefix):
+        return {
+            "maximum_center_shift_ratio": value(prefix+"MAX_CENTER_SHIFT_RATIO"),
+            "angle_tolerance_degrees": value(prefix+"ANGLE_TOLERANCE_DEGREES"),
+            "minimum_scale": value(prefix+"MIN_SCALE"),
+            "maximum_scale": value(prefix+"MAX_SCALE"),
+            "maximum_error_ratio": value(prefix+"MAX_ERROR_RATIO"),
+        }
+
+    return {
+        "angle_tolerance_degrees": value("TEMPLATE_CROSS_PHASE_ANGLE_TOLERANCE_DEGREES"),
+        "maximum_error_ratio": value("TEMPLATE_CROSS_PHASE_MAX_ERROR_RATIO"),
+        "template_matching": {
+            "same_phase": limits("TEMPLATE_SAME_PHASE_"),
+            "cross_phase": limits("TEMPLATE_CROSS_PHASE_"),
+            "triplet_maximum_error_ratio": value("TEMPLATE_TRIPLET_MAX_ERROR_RATIO"),
+        },
+        "same_pose_mode": {
+            "enabled": value("TEMPLATE_SAME_POSE_MODE_ENABLED"),
+            "angle_tolerance_degrees": value("TEMPLATE_SAME_POSE_ANGLE_TOLERANCE_DEGREES"),
+            "maximum_error_ratio": value("TEMPLATE_SAME_POSE_MAX_ERROR_RATIO"),
+        },
+    }
 
 
 def snapshot_algorithm_config(namespace):

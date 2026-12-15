@@ -26,14 +26,16 @@ from industrial_inspection.tools.slot_group_tracker import (
 from industrial_inspection.tools.slot_track_display import (
     slot_track_label, slot_track_record, draw_independent_track_states, quarantined_display_ids)
 from industrial_inspection.tools.slot_detection_policy import DetectionThresholds, prepare_business_detections
-from industrial_inspection.tools.slot_operation_alarms import group_operation_alarms, SlotMotionAlarmReview, final_loading_alarm
+from industrial_inspection.tools.slot_operation_alarms import (
+    group_operation_alarms, SlotMotionAlarmReview, final_loading_alarm,
+    g1_unload_origin_reference, reconcile_g1_origin_alarm)
 from industrial_inspection.tools.slot_two_point_contact import LOAD_CONTACT_DOMINANCE_MARGIN
 from industrial_inspection.tools.slot_local_redetection import (
     LocalRedetectionPolicy, recover_load_preview_support, recover_load_reach_hand,
     recover_missing_slots as recover_local_observations)
 from industrial_inspection.tools.roi_group_sequence import RoiGroupSequence
 from industrial_inspection.tools.slot_perspective_numbering import SlotPerspectiveNumbering
-from industrial_inspection.tools.slot_process_config import LOAD_NUMBERING_CALIBRATION_FILE
+from industrial_inspection.tools.slot_process_config import LOAD_NUMBERING_CALIBRATION_FILE, template_matching_config
 from industrial_inspection.tools.slot_process_config import UNLOAD_STATE_REVIEW_ENABLED, UNLOAD_STATE_REVIEW_WEIGHTS
 from industrial_inspection.tools.slot_unload_state_review import PremappingUnloadReview
 from industrial_inspection.tools.slot_load_contact_redetection import LoadContactHandRedetection
@@ -41,8 +43,6 @@ from industrial_inspection.tools.slot_process_config import (
     LOAD_CONTACT_HAND_REDETECT_ENABLED, LOAD_CONTACT_HAND_REDETECT_SECONDS,
     LOAD_CONTACT_HAND_REDETECT_WEIGHTS)
 from industrial_inspection.tools.slot_process_config import TWO_POINT_ORBIT_MATCHING_ENABLED
-from industrial_inspection.tools.slot_process_config import INDEPENDENT_TURN_ENABLED
-from industrial_inspection.tools.slot_process_config import STOPPED_GROUP_SELECTION_ENABLED
 from industrial_inspection.tools.slot_roi import draw_roi, pixel_polygon, load_roi, select_roi
 from industrial_inspection.tools.slot_byte_tracker import SlotByteTracker
 from industrial_inspection.tools.hatch_loading_inspection import (
@@ -67,7 +67,7 @@ FRAME_STRIDE = 1
 SLOT_ROI_FILE = base.SLOT_ROI_FILE  # 默认第一次ROI；可改成需要读取或保存的JSON配置路径
 ROI_RESELECT = base.ROI_RESELECT   # True：手动划分并保存；False：读取配置，也可在界面切换
 ROI_SELECT_FRAME = base.ROI_SELECT_FRAME
-DRAW_SLOT_ROI = base.DRAW_SLOT_ROI
+DRAW_SLOT_ROI = True          # 录制画面隐藏ROI边界，检测仍使用原ROI
 POINT_RADIUS = base.POINT_RADIUS
 
 # 下料停稳编号试验。开启后主视频和自动回归使用同一规则。
@@ -80,48 +80,16 @@ _TRIAL_UNLOAD_STABLE_SECONDS = .20
 REGRESSION_TESTS_ENABLED = False
 REGRESSION_DATASET_ROOT = Path(r"I:\youyan\test_dataset")
 REGRESSION_TEST_VIDEOS = (
-    ("测试视频1", REGRESSION_DATASET_ROOT / "测试视频1" / "camera_B_20260924_021033.avi",
+    ("测试视频28", REGRESSION_DATASET_ROOT / "测试视频28" / "camera_B_20260925_020003.avi",
      base.DEFAULT_SLOT_ROI_FILE),
-    ("测试视频2", REGRESSION_DATASET_ROOT / "测试视频2" / "camera_B_20260923_143845.avi",
+    ("测试视频29", REGRESSION_DATASET_ROOT / "测试视频29" / "camera_B_20260925_021503.avi",
      base.DEFAULT_SLOT_ROI_FILE),
-    ("测试视频3", REGRESSION_DATASET_ROOT / "测试视频3" / "camera_B_20260924_013432.avi",
+    ("测试视频30", REGRESSION_DATASET_ROOT / "测试视频30" / "camera_B_20260925_052618.avi",
      base.DEFAULT_SLOT_ROI_FILE),
-    ("测试视频4", REGRESSION_DATASET_ROOT / "测试视频4" / "camera_B_20260924_015247.avi",
+    ("测试视频31", REGRESSION_DATASET_ROOT / "测试视频31" / "camera_B_20260925_062054.avi",
      base.DEFAULT_SLOT_ROI_FILE),
-    ("测试视频5", REGRESSION_DATASET_ROOT / "测试视频5" / "camera_B_20260924_022902.avi",
+    ("测试视频32", REGRESSION_DATASET_ROOT / "测试视频32" / "camera_B_20260925_063912.avi",
      base.DEFAULT_SLOT_ROI_FILE),
-    ("测试视频6", REGRESSION_DATASET_ROOT / "测试视频6" / "camera_B_20260924_024720.avi",
-     base.DEFAULT_SLOT_ROI_FILE),
-    ("测试视频7", REGRESSION_DATASET_ROOT / "测试视频7" / "camera_B_20260924_052446.avi",
-     base.DEFAULT_SLOT_ROI_FILE),
-    ("测试视频8", REGRESSION_DATASET_ROOT / "测试视频8" / "camera_B_20260924_054543.avi",
-     base.DEFAULT_SLOT_ROI_FILE),
-    ("测试视频9", REGRESSION_DATASET_ROOT / "测试视频9" / "camera_B_20260924_060103.avi",
-     base.DEFAULT_SLOT_ROI_FILE),
-    ("测试视频10", REGRESSION_DATASET_ROOT / "测试视频10" / "camera_B_20260924_062208.avi",
-     base.DEFAULT_SLOT_ROI_FILE),
-    ("测试视频11", REGRESSION_DATASET_ROOT / "测试视频11" / "camera_B_20260924_064032.avi",
-     base.DEFAULT_SLOT_ROI_FILE),
-    ("测试视频12", REGRESSION_DATASET_ROOT / "测试视频12" / "camera_B_20260924_065915.avi",
-     base.DEFAULT_SLOT_ROI_FILE),
-    ("测试视频13", REGRESSION_DATASET_ROOT / "测试视频13" / "camera_B_20260924_071629.avi",
-     base.DEFAULT_SLOT_ROI_FILE),
-    ("测试视频14", REGRESSION_DATASET_ROOT / "测试视频14" / "camera_B_20260924_085126.avi",
-     base.DEFAULT_SLOT_ROI_FILE),
-    ("测试视频15", REGRESSION_DATASET_ROOT / "测试视频15" / "camera_B_20260924_090636.avi",
-     base.DEFAULT_SLOT_ROI_FILE),
-    ("测试视频16", REGRESSION_DATASET_ROOT / "测试视频16" / "camera_B_20260924_101647.avi",
-     base.DEFAULT_SLOT_ROI_FILE),
-    ("测试视频17", REGRESSION_DATASET_ROOT / "测试视频17" / "camera_B_20260924_100132.avi",
-     base.DEFAULT_SLOT_ROI_FILE),
-    ("测试视频18", REGRESSION_DATASET_ROOT / "测试视频18" / "camera_B_20260924_152229.avi",
-     base.DEFAULT_SLOT_ROI_FILE),
-    ("测试视频19", REGRESSION_DATASET_ROOT / "测试视频19" / "camera_B_20260924_110153.avi",
-     base.DEFAULT_SLOT_ROI_FILE),
-    ("测试视频20", REGRESSION_DATASET_ROOT / "测试视频20" / "camera_B_20260924_135209.avi",
-     base.DEFAULT_SLOT_ROI_FILE),
-    # ("测试视频21", REGRESSION_DATASET_ROOT / "测试视频21" / "camera_B_20260924_141430.avi",
-    #  base.DEFAULT_SLOT_ROI_FILE),
 )
 REGRESSION_OUTPUT_ROOT = OUTPUT_ROOT / "regression_runs"
 REGRESSION_WRITE_VIDEO = False  # 回归默认只保存流程数据；--with-video可显式打开
@@ -141,7 +109,7 @@ from industrial_inspection.tools.slot_process_config import (
     HATCH_MIN_CONFIRM_FRAMES, HATCH_MAX_GAP_SECONDS, HATCH_DISTANCE_MODE,
     HATCH_CLOSED_DISTANCE_MAX, HATCH_OPEN_DISTANCE_MIN, HATCH_MISSING_OPEN_SECONDS, HATCH_STARTUP_NO_HANDLE_SECONDS,
     HATCH_REFERENCE_UPDATE_ALPHA, CLOCKWISE_ORDER, DISPLAY_ABSOLUTE_SLOT_NUMBERS,
-    GROUP_TRACKING_ENABLED, AUTO_GROUP_SWITCH, EXIT_CONFIRM_SECONDS,
+    GROUP_TRACKING_ENABLED, AUTO_GROUP_SWITCH, IDENTITY_HANDOFF_ENABLED, EXIT_CONFIRM_SECONDS,
     EXIT_BOUNDARY_MARGIN_PX, EXIT_MIN_SLOTS, PARTIAL_EXIT_MIN_SLOTS,
     COMPLETED_EXIT_MARGIN_PX, COMPLETED_EXIT_MIN_FRAMES,
     COMPLETED_EXIT_ENABLED, ROTATION_EXIT_ENABLED, ROTATION_EXIT_MOTION_RATIO, ROTATION_EXIT_CONFIRM_SECONDS,
@@ -159,7 +127,9 @@ from industrial_inspection.tools.slot_process_config import (
     MIN_INITIALIZATION_FRAMES, INITIAL_GROUP_STABLE_SECONDS, INITIALIZATION_HISTORY_SECONDS,
     THREE_POINT_GROUP_INITIALIZATION, REQUIRE_FIRST_UNLOAD_EVENT_FOR_G1, S4_USE_PREVIOUS_GROUP_LAYOUTS,
     MATCH_DISTANCE_RATIO, CONFIRM_SECONDS,
-    MIN_CONFIRM_FRAMES, UNLOAD_EMPTY_CONFIRM_FRAMES, LOAD_POST_CONTACT_CONFIRM_FRAMES, VISUAL_REVERSAL_REVIEW_SECONDS,
+    MIN_CONFIRM_FRAMES, UNLOAD_INITIAL_FILLED_CONFIRM_FRAMES, UNLOAD_EMPTY_CONFIRM_FRAMES,
+    LOAD_POSITION_TEMPLATE_REVIEW_ENABLED,
+    LOAD_POST_CONTACT_CONFIRM_FRAMES, VISUAL_REVERSAL_REVIEW_SECONDS,
     IDENTITY_LOST_SECONDS, CONFLICT_CONF_MARGIN,
     HAND_OVERLAP_RATIO, LOAD_HAND_CONTACT_ENABLED, LOAD_HAND_CONTACT_SECONDS, LOAD_HAND_TRAJECTORY_ENABLED,
     LOAD_HAND_CONTACT_MIN_FRAMES, LOAD_HAND_CONTACT_OVERLAP_RATIO, LOAD_HAND_CONTACT_COMPETING_SLOT_ENABLED,
@@ -170,6 +140,7 @@ from industrial_inspection.tools.slot_process_config import (
     LOCAL_REDETECT_IMAGE_SIZE, TWO_POINT_EXTENSION_MULTIPLIER, TWO_POINT_HAND_HOLD_SECONDS,
     ROTATION_INTERVALS,
     SHOW_SLOT_TEXT, SHOW_ALL_DETECTION_BOXES, SHOW_NON_SLOT_DETECTION_BOXES,
+    SHOW_GRAY_DETECTION_BOXES, SHOW_DETECTION_LABELS, SHOW_DIAGNOSTIC_OVERLAYS,
     STATUS_PANEL_POSITION,
     BYTE_TRACK_SLOTS_ENABLED, BYTE_TRACK_LOW_CONFIDENCE,
     BYTE_TRACK_BUFFER_SECONDS, TRACK_CONFIDENCE_SMOOTHING_ENABLED, TRACK_CONFIDENCE_SMOOTHING_WINDOW,
@@ -317,9 +288,8 @@ def make_sequence(polygon,size,hand_region=None,*,args=None):
     tracker = make_tracker(region_px, unload_entry_numbering_seconds=numbering_seconds,
                            machine_center=machine_center)
     calibration = SlotPerspectiveNumbering.for_source(LOAD_NUMBERING_CALIBRATION_FILE,
-        getattr(args, "source", None), size)
+        getattr(args, "source", None), size, matching_config=template_matching_config(globals()))
     return RoiGroupSequence(tracker,pixel_polygon(polygon,size),enabled=AUTO_GROUP_SWITCH,
-        independent_turn_enabled=INDEPENDENT_TURN_ENABLED,
         load_numbering_calibration=calibration,
         buffer_px=ROI_TRACKING_MARGIN_PX,boundary_margin_px=EXIT_BOUNDARY_MARGIN_PX,
         completed_exit_margin_px=COMPLETED_EXIT_MARGIN_PX,
@@ -342,7 +312,8 @@ def make_sequence(polygon,size,hand_region=None,*,args=None):
             UNLOAD_ENTRY_UPPER_RIGHT_BAND_PX*min(size[0]/640, size[1]/480)),
         reject_transition_roi_detections=REJECT_TRANSITION_ROI_DETECTIONS,
         reuse_excluded_slot_templates=REUSE_EXCLUDED_SLOT_TEMPLATES,
-        stopped_group_selection_enabled=STOPPED_GROUP_SELECTION_ENABLED,
+        identity_handoff_enabled=IDENTITY_HANDOFF_ENABLED,
+        load_position_template_review_enabled=LOAD_POSITION_TEMPLATE_REVIEW_ENABLED,
         excluded_template_stop_seconds=EXCLUDED_TEMPLATE_STOP_SECONDS,
         excluded_template_stability_px=EXCLUDED_TEMPLATE_STABILITY_PX*min(size[0]/640, size[1]/480),
         transition_quarantine_min_frames=TRANSITION_QUARANTINE_MIN_FRAMES,
@@ -451,7 +422,8 @@ def build_process_report(summary, phase=None):
         continuous_sequence = [continuous_numbers[i] for i in sequence] if continuous_numbers else []
         groups.append({"group_id": group_id,"observed": snapshot is not None,
             "slot_completed": completed,"completed": snapshot is not None and all(completed),
-            "sequence": sequence,"order_result": None if snapshot is None else snapshot["order_result"],
+            "sequence": sequence,"order_result": None if snapshot is None else
+                snapshot.get("alarm_order_result", snapshot["order_result"]),
             "display_slot_numbers": [number_map.get(i) for i in range(1,5)],
             "display_sequence": [number_map.get(i) for i in sequence],
             "clockwise_start_slot_id": origin_numbering.get("first_internal_slot_id"),
@@ -597,18 +569,19 @@ def overlay_status(frame,snapshot,show_text=True,inspection=None,
     elif review_status := s4_load_review_status(snapshot):
         header = f"{header} · {review_status}"
     # 按实际文字宽度绘制状态面板，避免固定宽度黑框遮挡右上方画面。
-    panel_width = min(w, max(96, _status_text_width(header) + 20))
-    panel_height = min(h, 32)
-    if panel_position == "top_left":
-        panel_left = 0
-    elif panel_position == "top_right":
-        panel_left = max(0, w - panel_width)
-    else:
-        raise ValueError("panel_position must be 'top_left' or 'top_right'")
-    panel = frame[:panel_height, panel_left:panel_left + panel_width]
-    panel[:] = cv2.addWeighted(panel,.2,np.full_like(panel,20),.8,0)
-    header_color = (60, 60, 255) if alarm is not None else ((40,220,80) if complete else (0,165,255))
-    _draw_status_text(panel, header, header_color)
+    if panel_position is not None:
+        panel_width = min(w, max(96, _status_text_width(header) + 20))
+        panel_height = min(h, 32)
+        if panel_position == "top_left":
+            panel_left = 0
+        elif panel_position == "top_right":
+            panel_left = max(0, w - panel_width)
+        else:
+            raise ValueError("panel_position must be None, 'top_left' or 'top_right'")
+        panel = frame[:panel_height, panel_left:panel_left + panel_width]
+        panel[:] = cv2.addWeighted(panel,.2,np.full_like(panel,20),.8,0)
+        header_color = (60, 60, 255) if alarm is not None else ((40,220,80) if complete else (0,165,255))
+        _draw_status_text(panel, header, header_color)
     quarantined = quarantined_display_ids(snapshot)
     for slot in snapshot["slots"]:
         if slot.get('byte_track_id') in quarantined:
@@ -637,22 +610,29 @@ def overlay_status(frame,snapshot,show_text=True,inspection=None,
         if display_state != "unknown":
             cv2.circle(frame,point,POINT_RADIUS+1,(0,0,0),-1,cv2.LINE_AA)
             cv2.circle(frame,point,POINT_RADIUS,color,-1,cv2.LINE_AA)
-        if is_prediction or display_state == "unknown":
+        if SHOW_DIAGNOSTIC_OVERLAYS and (is_prediction or display_state == "unknown"):
             edge_color = (0,255,255) if is_prediction else color
             cv2.circle(frame,point,POINT_RADIUS+2,edge_color,1,cv2.LINE_AA)
         # Provisional points are identified by their ByteTrack boxes. Showing
         # the internal temporary array index here would look like a stable ID.
         if show_text and snapshot.get("slot_numbering_status") == "final":
             number = slot.get('display_slot_id')
-            label_slot = f"S{slot['slot_id']}"
-            if number is not None:
-                label_slot = f"{number}/{label_slot}" if snapshot.get('display_absolute_slot_numbers') else f"{label_slot}/{number}"
-            label = f"G{slot['group_id']}-{label_slot} {slot['state']}"
+            if snapshot.get('display_absolute_slot_numbers'):
+                if number is None:
+                    continue
+                label = str(number)
+            else:
+                label_slot = f"S{slot['slot_id']}"
+                if number is not None:
+                    label_slot = f"{label_slot}/{number}"
+                label = f"G{slot['group_id']}-{label_slot} {slot['state']}"
             (tw,th),_ = cv2.getTextSize(label,cv2.FONT_HERSHEY_SIMPLEX,.38,1)
             left = max(0,min(w-tw-3,point[0]+7))
             top = max(th+3,min(h-3,point[1]-7))
             cv2.putText(frame,label,(left,top),cv2.FONT_HERSHEY_SIMPLEX,.38,(0,0,0),3,cv2.LINE_AA)
             cv2.putText(frame,label,(left,top),cv2.FONT_HERSHEY_SIMPLEX,.38,color,1,cv2.LINE_AA)
+    if not SHOW_DIAGNOSTIC_OVERLAYS:
+        return frame
     if snapshot["identity_status"] == "lost":
         cv2.putText(frame,"Identity lost: restart a verified group clip",(8,h-12),cv2.FONT_HERSHEY_SIMPLEX,.43,(0,0,255),1,cv2.LINE_AA)
     elif snapshot.get("pending_initialization") is not None:
@@ -677,13 +657,16 @@ def draw_slot_tracks(frame, detections, snapshot, roi_contour):
         x1, y1, x2, y2 = (int(round(value)) for value in item["xyxy"])
         track_id = item.get("track_id")
         isolated = track_id in quarantined
+        if not SHOW_GRAY_DETECTION_BOXES and (isolated or track_id is None):
+            continue
         color = (120, 120, 120) if isolated else ((255, 170, 0) if track_id is not None else (150, 150, 150))
         cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
         label = slot_track_label(item, snapshot)
         if isolated:
             label += " ISOLATED"
-        cv2.putText(frame, label, (x1, max(14, y1 - 4)), cv2.FONT_HERSHEY_SIMPLEX,
-                    .4, color, 1, cv2.LINE_AA)
+        if SHOW_DETECTION_LABELS:
+            cv2.putText(frame, label, (x1, max(14, y1 - 4)), cv2.FONT_HERSHEY_SIMPLEX,
+                        .4, color, 1, cv2.LINE_AA)
     return frame
 
 
@@ -704,6 +687,8 @@ def draw_all_detection_boxes(frame, detections, snapshot, sequence):
         retired = is_slot and sequence.is_retired_track(track_id)
         isolated = is_slot and track_id in quarantined
         if is_slot:
+            if not SHOW_GRAY_DETECTION_BOXES and (retired or isolated or track_id is None):
+                continue
             if retired or isolated:
                 color = (120, 120, 120)
             else:
@@ -718,31 +703,26 @@ def draw_all_detection_boxes(frame, detections, snapshot, sequence):
             label = (f"{item.get('class_name', 'det')} "
                      f"{float(item.get('confidence', 0.0)):.2f}")
         cv2.rectangle(frame, (x1, y1), (x2, y2), color, 1, cv2.LINE_AA)
-        cv2.putText(frame, label, (max(0, x1), max(14, y1 - 4)),
-                    cv2.FONT_HERSHEY_SIMPLEX, .34, color, 1, cv2.LINE_AA)
+        if SHOW_DETECTION_LABELS:
+            cv2.putText(frame, label, (max(0, x1), max(14, y1 - 4)),
+                        cv2.FONT_HERSHEY_SIMPLEX, .34, color, 1, cv2.LINE_AA)
     return frame
 
 
 def draw_predicted_slot_boxes(frame, slots, roi_contour, *, color=(0, 220, 255), label_prefix="S",
-                              absolute=False, preview=False, two_point_contacts=(), group_id=None):
+                              absolute=False, preview=False):
     """Show geometry-backed virtual slot tracks as dashed boxes inside the ROI."""
     for slot in slots:
         box = slot.get("tracking_box_xyxy")
         center = slot.get("center_xy")
         if box is None or center is None or cv2.pointPolygonTest(roi_contour, tuple(center), False) < 0:
             continue
-        # A verified 2PT overlay already shows this same slot and its contact
-        # status. Keep its actual contact box; do not paint a second outline.
-        # Unnumbered previews and different positions remain distinguishable.
-        if (slot.get("slot_id") is not None and slot.get("group_id") == group_id
-                and any(item.get("slot_id") == slot["slot_id"]
-                        and np.linalg.norm(np.subtract(item["center_xy"], center)) <= 2.
-                        for item in two_point_contacts)):
-            continue
         contact = slot.get("hand_contact") if preview else None
         box_color = (160, 160, 160) if slot.get("position_is_held") else color
         if contact and (contact["pending"] or contact["accepted"]):
             box_color = (220, 60, 220)
+        if box_color == (160, 160, 160) and not SHOW_GRAY_DETECTION_BOXES:
+            continue
         x1, y1, x2, y2 = (int(round(value)) for value in box)
         for x in range(x1, x2, 12):
             cv2.line(frame, (x, y1), (min(x+6, x2), y1), box_color, 1, cv2.LINE_AA)
@@ -752,7 +732,7 @@ def draw_predicted_slot_boxes(frame, slots, roi_contour, *, color=(0, 220, 255),
             cv2.line(frame, (x2, y), (x2, min(y+6, y2)), box_color, 1, cv2.LINE_AA)
         if preview:
             label = f"G{slot['group_id']} 3PT PREVIEW"
-            if support_box := slot.get("local_support_box_xyxy"):
+            if SHOW_DIAGNOSTIC_OVERLAYS and (support_box := slot.get("local_support_box_xyxy")):
                 sx1, sy1, sx2, sy2 = map(round, support_box)
                 cv2.rectangle(frame, (sx1, sy1), (sx2, sy2), (255, 185, 0), 1, cv2.LINE_AA)
                 label += " +LOCAL"
@@ -760,13 +740,15 @@ def draw_predicted_slot_boxes(frame, slots, roi_contour, *, color=(0, 220, 255),
                 label += " WAIT" if contact["released_at"] is not None else " TOUCH"
             elif contact and contact["accepted"]:
                 label += " TOUCH?"
-            cv2.circle(frame, tuple(map(round, center)), POINT_RADIUS+2, (0, 255, 255), 1, cv2.LINE_AA)
+            if SHOW_DIAGNOSTIC_OVERLAYS:
+                cv2.circle(frame, tuple(map(round, center)), POINT_RADIUS+2, (0, 255, 255), 1, cv2.LINE_AA)
         else:
             number = slot.get('display_slot_id')
             slot_label = (str(number) if number is not None else "pending") if absolute else (f"{label_prefix}{slot['slot_id']}" if label_prefix else "slot")
             label = f"G{slot['group_id']}-{slot_label} PRED"
-        cv2.putText(frame, label, (x1, max(14, y1-4)), cv2.FONT_HERSHEY_SIMPLEX,
-                    .38, box_color, 1, cv2.LINE_AA)
+        if SHOW_DETECTION_LABELS:
+            cv2.putText(frame, label, (x1, max(14, y1-4)), cv2.FONT_HERSHEY_SIMPLEX,
+                        .38, box_color, 1, cv2.LINE_AA)
     return frame
 
 
@@ -787,10 +769,11 @@ def draw_two_point_hand_contacts(frame, contacts):
             text += " HOLD"
         if not contact.get("held") or contact["status"] != "prediction":
             text += f" {label}"
-        cv2.putText(frame, text, (max(0, x1), max(14, y1-4)),
-                    cv2.FONT_HERSHEY_SIMPLEX, .38, color, 1, cv2.LINE_AA)
+        if SHOW_DETECTION_LABELS:
+            cv2.putText(frame, text, (max(0, x1), max(14, y1-4)),
+                        cv2.FONT_HERSHEY_SIMPLEX, .38, color, 1, cv2.LINE_AA)
     # Draw the centers over both boxes, even when their outlines overlap.
-    for contact in contacts:
+    for contact in contacts if SHOW_DIAGNOSTIC_OVERLAYS else ():
         center = tuple(map(round, contact["center_xy"]))
         cv2.drawMarker(frame, center, (0, 0, 0), cv2.MARKER_CROSS, 15, 3, cv2.LINE_AA)
         cv2.drawMarker(frame, center, (255, 255, 255), cv2.MARKER_CROSS, 15, 1, cv2.LINE_AA)
@@ -823,6 +806,8 @@ def _run_prediction_once(args,*,on_frame=None,on_log=None,should_stop=None,roi_p
     alarms = {}
     finalized_alarm_groups = set()
     latest_alarm = None
+    alarm_expected_sequence = None
+    alarm_origin_reference = g1_unload_origin_reference([], CLOCKWISE_ORDER)
 
     def update_display_numbering(snapshot):
         def update_origin(origin, events):
@@ -1093,6 +1078,7 @@ def _run_prediction_once(args,*,on_frame=None,on_log=None,should_stop=None,roi_p
         "s4_hand_region_normalized": (None if context.get("s4_hand_region") is None
                                       else context["s4_hand_region"].tolist()),
         "confirm_seconds": CONFIRM_SECONDS,"min_confirm_frames": MIN_CONFIRM_FRAMES,
+        "unload_initial_filled_confirm_frames": min(MIN_CONFIRM_FRAMES, UNLOAD_INITIAL_FILLED_CONFIRM_FRAMES),
         "unload_empty_confirm_frames": UNLOAD_EMPTY_CONFIRM_FRAMES,
         "visual_reversal_review_seconds": tracker.visual_reversal_review_seconds,
         "load_hand_contact_config": {"enabled": LOAD_HAND_CONTACT_ENABLED,
@@ -1223,18 +1209,48 @@ def _run_prediction_once(args,*,on_frame=None,on_log=None,should_stop=None,roi_p
                         log("上料完成" if item.get('all_filled') else "上料未完成")
 
             def publish_operation_alarms(snapshot, now, *, hatch_closed=False, pending_tail=None):
-                nonlocal latest_alarm
+                nonlocal latest_alarm, alarm_expected_sequence, alarm_origin_reference
                 snapshot["new_alarms"] = []
+                snapshot.pop('alarm_banner', None)
                 if inspection is not None and inspection.started_at is None:
                     return
+
+                reference_group = next((group for group in sequence.closed_groups
+                    if group['phase'] == 'unload' and group['group_id'] == 1), None)
+                reference_events = reference_group['events'] if reference_group is not None else []
+                reference_snapshot = reference_group['snapshot'] if reference_group is not None else {}
+                reference_closed = reference_group is not None
+                if reference_group is None and snapshot['phase'] == 'unload' and snapshot['group_id'] == 1:
+                    reference_events, reference_snapshot = sequence.tracker.events, snapshot
+                    reference_closed = hatch_closed or (inspection is not None and inspection.closed_at is not None)
+                reference_pending = bool(reference_snapshot.get('s4_unload_review_pending')
+                    or (reference_group is not None and reference_group.get('unload_reversal_review_pending')))
+                revised_reference = g1_unload_origin_reference(reference_events, CLOCKWISE_ORDER,
+                    closed=reference_closed, pending=reference_pending)
+                if revised_reference != alarm_origin_reference:
+                    # Closed groups must be reviewed again when the shared origin changes.
+                    finalized_alarm_groups.clear()
+                    alarm_origin_reference = revised_reference
+                alarm_expected_sequence = alarm_origin_reference['expected_slot_sequence']
+                expected_sequence = (alarm_expected_sequence
+                    if alarm_origin_reference['status'] == 'finalized' else None)
+                finalized_alarm_groups.difference_update(
+                    (event['phase'], event['group_id']) for event in snapshot.get('new_group_events', ())
+                    if event['type'] == 'group_updated')
 
                 def check(group_snapshot, confirmed_events, close_reason=None):
                     nonlocal latest_alarm
                     group_id, phase = group_snapshot["group_id"], group_snapshot["phase"]
                     mapping = display_slot_numbering.get(group_id, {}).get("mapping", {})
-                    for alarm in group_operation_alarms(group_snapshot, confirmed_events, mapping, now,
-                                                        close_reason=close_reason, clockwise=CLOCKWISE_ORDER,
-                                                        motion_review=alarm_motion_review):
+                    current_alarms = group_operation_alarms(group_snapshot, confirmed_events, mapping, now,
+                        close_reason=close_reason, clockwise=CLOCKWISE_ORDER,
+                        motion_review=alarm_motion_review, expected_sequence=expected_sequence)
+                    retracted = reconcile_g1_origin_alarm(alarms, phase, group_id, current_alarms, now)
+                    if retracted:
+                        publish_inspection_events(retracted)
+                        action = '下料' if phase == 'unload' else '上料'
+                        log(f"{now:.2f}s G{group_id} {action}起点报警已撤回：按更新后的G1动作起点重新核验")
+                    for alarm in current_alarms:
                         key = (phase, group_id, alarm["type"])
                         if key in alarms:
                             continue
@@ -1260,6 +1276,7 @@ def _run_prediction_once(args,*,on_frame=None,on_log=None,should_stop=None,roi_p
                 if active not in archived:
                     seen = any(slot["center_xy"] is not None for slot in snapshot["slots"])
                     check(snapshot, sequence.tracker.events, "hatch_closed" if hatch_closed and seen else None)
+                latest_alarm = max(alarms.values(), key=lambda item: item['at'], default=None)
                 if (latest_alarm is not None and now-latest_alarm["at"] <= 3.
                         and not alarm_motion_review.paused):
                     snapshot["alarm_banner"] = latest_alarm
@@ -1581,7 +1598,7 @@ def _run_prediction_once(args,*,on_frame=None,on_log=None,should_stop=None,roi_p
                     if SHOW_ALL_DETECTION_BOXES:
                         draw_all_detection_boxes(plotted, tracked_raw, snapshot, sequence)
                     else:
-                        others = [o for o in raw if o["class_name"] not in SLOT_STATES
+                        others = [o for o in raw if SHOW_NON_SLOT_DETECTION_BOXES and o["class_name"] not in SLOT_STATES
                                   and o["confidence"] >= thresholds.display]
                         plotted = draw_detection_points(frame, others, radius=POINT_RADIUS)
                         if slot_track_detections:
@@ -1592,7 +1609,6 @@ def _run_prediction_once(args,*,on_frame=None,on_log=None,should_stop=None,roi_p
                                              and not sequence.is_retired_track(item.get('track_id'))]
                             draw_slot_tracks(plotted, display_slots, snapshot, sequence.contour)
                     preview = snapshot.get("three_point_preview")
-                    two_point_contacts = snapshot.get("two_point_hand_contacts", ())
                     if preview is not None:
                         draw_predicted_slot_boxes(plotted, (preview,), sequence.contour, preview=True)
                     else:
@@ -1600,13 +1616,13 @@ def _run_prediction_once(args,*,on_frame=None,on_log=None,should_stop=None,roi_p
                             [slot for slot in snapshot.get("slots", []) if slot.get("position_is_prediction")],
                             sequence.contour,
                             label_prefix="S" if snapshot.get("slot_numbering_status") == "final" else None,
-                            absolute=DISPLAY_ABSOLUTE_SLOT_NUMBERS,
-                            two_point_contacts=two_point_contacts, group_id=snapshot["group_id"])
-                    draw_two_point_hand_contacts(plotted, two_point_contacts)
-                    draw_load_trajectory_reviews(plotted, snapshot)
+                            absolute=DISPLAY_ABSOLUTE_SLOT_NUMBERS)
+                    draw_two_point_hand_contacts(plotted, snapshot.get("two_point_hand_contacts", ()))
+                    if SHOW_DIAGNOSTIC_OVERLAYS:
+                        draw_load_trajectory_reviews(plotted, snapshot)
                     if DRAW_SLOT_ROI:
                         draw_roi(plotted,polygon)
-                    if tracker.machine_center is not None:
+                    if SHOW_DIAGNOSTIC_OVERLAYS and tracker.machine_center is not None:
                         center = tuple(int(round(value)) for value in tracker.machine_center)
                         cv2.drawMarker(plotted, center, (0, 255, 255), cv2.MARKER_CROSS, 16, 1)
                     overlay_status(plotted,snapshot,SHOW_SLOT_TEXT,
@@ -1713,6 +1729,7 @@ def _run_prediction_once(args,*,on_frame=None,on_log=None,should_stop=None,roi_p
                        final_group_snapshot=final_snapshot,events=sequence.all_events,
                        closed_groups=sequence.closed_groups,
                        inspection_events=inspection_history,operation_alarms=list(alarms.values()),
+                       operation_sequence_reference=alarm_origin_reference,
                        display_slot_numbering={str(k):v for k,v in display_slot_numbering.items()},
                        display_absolute_slot_numbers=DISPLAY_ABSOLUTE_SLOT_NUMBERS)
         if sequence.cancelled_s4_inferred_loads or sequence.revised_transition_loads:

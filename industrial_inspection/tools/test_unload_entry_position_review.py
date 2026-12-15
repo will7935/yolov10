@@ -24,7 +24,7 @@ class UnloadEntryPositionReviewTests(unittest.TestCase):
     def test_existing_edge_band_is_allowed_but_outsider_is_not(self):
         tracker = self.tracker()
         inside, edge, outside = [self.candidate(tracker, x, tid) for x, tid in ((4.9,1),(-8.,2),(-17.2,3))]
-        admitted, rejected = tracker._review_unload_entry_candidates([inside, edge, outside], self.roi)
+        admitted, rejected = tracker._review_entry_candidates([inside, edge, outside], self.roi)
         self.assertEqual([obj['track_id'] for obj in admitted], [1,2])
         self.assertEqual(rejected, {3})
 
@@ -32,11 +32,11 @@ class UnloadEntryPositionReviewTests(unittest.TestCase):
         tracker = self.tracker()
         tracker._entry_track_ids = [160]
         tracker._entry_points = [np.array([4.9, 100.])]
-        admitted, rejected = tracker._review_unload_entry_candidates([self.candidate(tracker,-17.2)], self.roi)
+        admitted, rejected = tracker._review_entry_candidates([self.candidate(tracker,-17.2)], self.roi)
         self.assertEqual(admitted, [])
         self.assertEqual(rejected, {160})
         # There is no persistent blacklist: a returning candidate is reviewed anew.
-        admitted, rejected = tracker._review_unload_entry_candidates([self.candidate(tracker,4.9)], self.roi)
+        admitted, rejected = tracker._review_entry_candidates([self.candidate(tracker,4.9)], self.roi)
         self.assertEqual(len(admitted), 1)
         self.assertEqual(rejected, set())
 
@@ -44,7 +44,7 @@ class UnloadEntryPositionReviewTests(unittest.TestCase):
         tracker = self.tracker()
         tracker._entry_track_ids = [160]
         tracker._entry_points = [np.array([-17.2, 100.])]
-        self.assertEqual(tracker._review_unload_entry_candidates([], self.roi)[1], {160})
+        self.assertEqual(tracker._review_entry_candidates([], self.roi)[1], {160})
 
     def test_pruning_preserves_retained_states_and_remaps_their_events_once(self):
         tracker = self.tracker()
@@ -63,10 +63,10 @@ class UnloadEntryPositionReviewTests(unittest.TestCase):
         self.assertEqual([e['slot_id'] for e in tracker._entry_events], [1,2,3])
         self.assertEqual(tracker._initial_seen, {0,1,2})
 
-    def test_loading_and_already_numbered_tracking_keep_existing_rules(self):
+    def test_loading_is_reviewed_but_numbered_tracking_is_unchanged(self):
         tracker = self.tracker('load')
         outside = self.candidate(tracker,-17.2)
-        self.assertEqual(tracker._review_unload_entry_candidates([outside],self.roi), ([outside],set()))
+        self.assertEqual(tracker._review_entry_candidates([outside],self.roi), ([],{160}))
         tracker = SlotGroupTracker(CENTERS, group_id=2, phase='unload', confirm_seconds=0.)
         tracker.update([detection(i,'filled',track_id=i) for i in (1,2,3,4)],0.,roi_contour=self.roi)
         self.assertNotIn('entry_position_review',tracker.initialization)

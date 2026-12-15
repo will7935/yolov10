@@ -3,18 +3,19 @@ from __future__ import annotations
 
 from collections import deque
 from copy import deepcopy
+from itertools import combinations
 
 import cv2
 import numpy as np
 from scipy.optimize import linear_sum_assignment
 
 from industrial_inspection.tools.slot_group_tracker import (
-    SLOT_STATES, box_containment, box_iou, slot_layout_error, valid_slot_geometry)
+    SLOT_STATES, box_containment, box_iou, slot_layout_error, valid_slot_geometry,
+    infer_fourth_parallelogram_candidates)
+from industrial_inspection.tools.slot_identity_handoff import CarrierHandoff, _similarity
 from industrial_inspection.tools.slot_s4_load_lookback import S4LoadLookback
 from industrial_inspection.tools.slot_track_state import InitialEdgeSlot, SlotTrackStateStore
 from industrial_inspection.tools.slot_two_point_contact import TwoPointHandContact
-from industrial_inspection.tools.slot_carrier_turn import CarrierTurnMonitor
-from industrial_inspection.tools.slot_stopped_group_selection import StoppedGroupReview
 from industrial_inspection.tools.slot_template_reuse import (
     inconsistent_bound_ids, match_excluded_quartet, match_excluded_triplet)
 
@@ -48,8 +49,8 @@ class RoiGroupSequence:
                  use_previous_s4_layouts=False, edge_evidence_px=0.0,
                  unload_entry_upper_right_band=(0., 0.), two_point_extension_multiplier=0.,
                  two_point_hand_hold_seconds=.8, load_numbering_calibration=None, two_point_calibrated_orbit=False,
-                 load_orbit_rotation_degrees=None, independent_turn_enabled=False,
-                 stopped_group_selection_enabled=False):
+                 load_orbit_rotation_degrees=None, identity_handoff_enabled=False,
+                 load_position_template_review_enabled=False):
         self.tracker = tracker
         self.contour = np.asarray(contour,dtype=np.float32)
         if self.contour.ndim != 2 or self.contour.shape[1] != 2 or not cv2.isContourConvex(self.contour):
@@ -78,6 +79,15 @@ class RoiGroupSequence:
             if not isinstance(frames, (int, np.integer)) or isinstance(frames, bool) or frames < 1:
                 raise ValueError("旧组未绑定轨迹的隔离出现帧数须为正整数")
         self.enabled, self.buffer_px, self.margin = enabled, buffer_px, boundary_margin_px
+        self.identity_handoff_enabled = bool(identity_handoff_enabled)
+        tracker.identity_continuity_enabled = self.identity_handoff_enabled
+        self.load_position_template_review_enabled = bool(load_position_template_review_enabled)
+        tracker.load_position_template_review_enabled = self.load_position_template_review_enabled
+        self.handoff = CarrierHandoff(motion_ratio=rotation_exit_motion_ratio,
+            settle_seconds=rotation_exit_confirm_seconds,
+            rearm_seconds=max(entry_seconds,rotation_exit_boundary_confirm_seconds))
+        self._handoff_closed_sources = set()
+        self._pending_handoff = None
         if (not np.isfinite(rotation_exit_motion_ratio) or rotation_exit_motion_ratio <= 0
                 or not np.isfinite(rotation_exit_confirm_seconds) or rotation_exit_confirm_seconds <= 0
                 or not np.isfinite(rotation_exit_boundary_confirm_seconds) or rotation_exit_boundary_confirm_seconds <= 0):
@@ -99,15 +109,6 @@ class RoiGroupSequence:
         self.motion_pause_ratio, self.entry_seconds = motion_pause_ratio, entry_seconds
         self.entry_stability_ratio = entry_stability_ratio
         self.entry_match_distance_px = float(entry_match_distance_px)
-        self.independent_turn_enabled = bool(independent_turn_enabled)
-        tracker.require_current_entry_stability = self.independent_turn_enabled
-        self.turn_monitor = CarrierTurnMonitor(self.contour, lost_seconds=tracker.lost_seconds,
-            distance_px=self.entry_match_distance_px, motion_ratio=rotation_exit_motion_ratio,
-            settle_seconds=rotation_exit_confirm_seconds, stability_ratio=entry_stability_ratio,
-            boundary_margin_px=boundary_margin_px)
-        self._identity_recovery = None
-        self._turn_entry_armed = False
-        self._turn_entry_pose = None
         self.entry_birth_fraction = float(entry_birth_fraction)
         band_start, band_width = map(float, unload_entry_upper_right_band)
         if not np.isfinite([band_start, band_width]).all() or min(band_start, band_width) < 0:
@@ -194,13 +195,10 @@ class RoiGroupSequence:
             reidentification_max_gap_seconds=reidentification_max_gap_seconds,
             reidentification_max_distance_px=reidentification_max_distance_px)
         tracker.track_store = self.track_store
+        self.track_store.visit_continuity_enabled = self.identity_handoff_enabled
         self.departing_track_ids = []
         self.departing_phase = None
         self._track_rejections = {}
-        self._prediction_candidate_reviews = {}
-        self.stopped_group_selection_enabled = stopped_group_selection_enabled
-        self._stopped_group_reviews = {}
-        self._stopped_group_diagnostic = dict(status='inactive')
         # 按工序和组号保留所有曾进入ROI的槽框，包括未绑定槽号的ID。
         # 这里只记录历史；当前组内漏检后恢复时不因此拒绝该ID。
         self._group_roi_tracks = {}
@@ -425,7 +423,7 @@ class RoiGroupSequence:
                     self._reject_track(obj, 'outside_roi')
                 continue
             progress = self._entry_progress(center)
-            late_visible = (established_group or self.independent_turn_enabled) and distance >= self.margin
+            late_visible = established_group and distance >= self.margin
             if established or progress is None or progress <= self.entry_birth_fraction or late_visible:
                 if (tracker.phase == 'unload' and owner is None and track_id not in entry_ids
                         and self._in_unload_entry_upper_right_band(center)):
@@ -443,7 +441,8 @@ class RoiGroupSequence:
     def _new_tracker(self, group_id, *, entry=False, phase=None):
         result = deepcopy(self.tracker)
         result.reset_group(group_id,phase=phase)
-        result.require_current_entry_stability = self.independent_turn_enabled
+        result.identity_continuity_enabled = self.identity_handoff_enabled
+        result.load_position_template_review_enabled = self.load_position_template_review_enabled
         result.track_store = self.track_store
         if self.use_previous_s4_layouts and result.phase == "unload":
             references = [(old_group, np.median(samples, axis=0))
@@ -468,18 +467,28 @@ class RoiGroupSequence:
             result.initialization_stability_ratio = self.entry_stability_ratio
         return result
 
-    def _record_unload_layout(self, result, now):
+    def _record_unload_layout(self, result, now, objects=None):
         """Keep a bounded set of stable measured quartets per unloading group."""
         tracker = self.tracker
         if (self.state != "active" or result["slot_numbering_status"] != "final"
                 or tracker.phase != "unload" or tracker.last_time != now
                 or not self._observations_enabled or tracker.identity_lost
-                or any(not slot.geometry_observed or slot.geometry_inferred
-                       or slot.observation not in ("empty", "filled") for slot in tracker.slots)
+                or any(not slot.geometry_observed or slot.geometry_inferred for slot in tracker.slots)
                 or None in tracker.byte_track_ids or len(set(tracker.byte_track_ids)) != 4
                 or not valid_slot_geometry(tracker.points)):
             self._layout_samples.clear()
             return
+        if objects is not None:
+            # A state-review miss does not invalidate a real box's position.
+            # Check geometric evidence directly instead of using empty/filled
+            # observations as a proxy for visibility, conflict and occlusion.
+            real = [obj for obj in tracker._candidates(objects)
+                    if obj.get('track_id') in tracker.byte_track_ids
+                    and obj.get('detection_source') != 'local_crop']
+            if (len(real) != 4 or len({obj.get('track_id') for obj in real}) != 4
+                    or any(obj['conflict'] or tracker._occluded(obj, self._hands) for obj in real)):
+                self._layout_samples.clear()
+                return
         points = tracker.points
         key = (tracker.group_id, tuple(tracker.byte_track_ids))
         if key != self._layout_sample_key or (self._layout_samples and np.max(
@@ -500,9 +509,6 @@ class RoiGroupSequence:
     def _record_g1_load_layout(self, result, now):
         """Record a stable G1 template, including uniquely verified two-point numbering."""
         tracker = self.tracker
-        if (self.independent_turn_enabled and tracker.phase=='load' and tracker.group_id==1
-                and self._waiting_first_load_operation()):
-            return
         # Formal numbering has already validated this pose. Cache it immediately;
         # a hidden measured slot must not prevent later groups obtaining a template.
         if (self._g1_load_layout is None and self.load_numbering_calibration is not None
@@ -676,7 +682,6 @@ class RoiGroupSequence:
                     and not any(event.get("action") == "unload"
                                 and event.get("expected_action", False)
                                 and event.get("confirmed_at") is not None
-                                and (not self.independent_turn_enabled or not event.get('inferred'))
                                 for event in events))
 
     def _release_initial_g1_event_gate(self, result):
@@ -686,14 +691,9 @@ class RoiGroupSequence:
         if not any(event.get("action") == "unload"
                    and event.get("expected_action", False)
                    and event.get("confirmed_at") is not None
-                   and (not self.independent_turn_enabled or not event.get('inferred'))
                    for event in self.tracker.events):
             return result
         self._g1_waiting_event = False
-        # The first credible operation anchors G1 to its operating pose rather
-        # than the earlier moving entry pose. Slot numbers and events stay put.
-        self.tracker._recovery_reference_points = self.tracker.points.copy()
-        self.turn_monitor.reset()
         buffered = self._g1_pending_events
         self._g1_pending_events = []
         result["new_events"] = buffered + list(result.get("new_events", []))
@@ -736,6 +736,7 @@ class RoiGroupSequence:
         # visible tracks are insufficient: the fourth may be the stale point
         # that later produces a delayed or incorrect S-slot mapping.
         current_inside_ids = set()
+        visible_inside_ids = set()
         current_centers = {}
         if objects is not None:
             for obj in objects:
@@ -748,6 +749,7 @@ class RoiGroupSequence:
                 center = [(box[0]+box[2])/2, (box[1]+box[3])/2]
                 if self._distance(center) >= 0:
                     track_id = int(obj["track_id"])
+                    visible_inside_ids.add(track_id)
                     if track_id in provisional_ids:
                         current_inside_ids.add(track_id)
                         current_centers[track_id] = np.asarray(center, dtype=float)
@@ -819,9 +821,11 @@ class RoiGroupSequence:
         if not outside and objects is not None and not protect_stable_candidate:
             provisional = getattr(self.tracker, "_provisional", None)
             known_ids = set(self.tracker.byte_track_ids)
+            reference_ids = self.tracker.byte_track_ids
             reference = self.tracker.reference_points
             if provisional is not None:
                 known_ids.update(provisional.byte_track_ids)
+                reference_ids = provisional.byte_track_ids
                 reference = provisional.reference_points
             reference = None if reference is None else np.asarray(reference, dtype=float)
             for obj in objects:
@@ -834,9 +838,16 @@ class RoiGroupSequence:
                 if (self._distance(center) >= -self.margin
                         or self._is_supported_initial_edge(obj.get("track_id"), center)):
                     continue
-                near_known_point = (reference is not None and len(reference)
-                                    and np.min(np.linalg.norm(reference-center, axis=1))
-                                    <= self.entry_match_distance_px)
+                near_known_point = False
+                if reference is not None and len(reference):
+                    distances = np.linalg.norm(reference-center, axis=1)
+                    nearest = int(np.argmin(distances))
+                    near_known_point = distances[nearest] <= self.entry_match_distance_px
+                    # 原槽仍在ROI内时，另一个外部ID不是它的出界接续。
+                    # 只忽略该框的出界证据，当前帧仍正常关联和观察状态。
+                    if (obj.get("track_id") not in known_ids
+                            and reference_ids[nearest] in visible_inside_ids):
+                        continue
                 if obj.get("track_id") in known_ids or near_known_point:
                     outside = True
                     break
@@ -1309,9 +1320,6 @@ class RoiGroupSequence:
 
     def _arm(self, now):
         self.state = "active"
-        self.turn_monitor.reset()
-        self._turn_entry_armed = False
-        self._turn_entry_pose = None
         identity = (self.tracker.phase, self.tracker.group_id)
         if self._outside_mapping_quarantine_group != identity:
             self._outside_mapping_quarantine_track_ids.clear()
@@ -1320,7 +1328,6 @@ class RoiGroupSequence:
         self.anchor = self.tracker.reference_points.mean(axis=0).copy()
         self.anchor_distance = self._distance(self.anchor)
         self.anchor_points = self.tracker.points.copy()
-        self.tracker._recovery_reference_points = self.tracker.reference_points.copy()
         self.anchor_spacing = self.tracker._spacing()
         self.inside_seen, self.crossed = {}, {}
         self._inside_track_ids.clear()
@@ -1336,6 +1343,15 @@ class RoiGroupSequence:
         self._required_crossings = self.exit_min_slots
         self._entry_count = 0
         self._motion_support = []
+        if self.identity_handoff_enabled:
+            self.handoff.bind(identity,self.tracker.reference_points,self.tracker.byte_track_ids,now)
+            # Formal numbering already required the incoming measured layout
+            # to stop. Use that fresh reference instead of delaying all exits
+            # behind a second, stricter stop gate.
+            if not self.handoff.armed:
+                self.handoff.armed=True
+                self.handoff.anchor=self.tracker.reference_points.copy()
+                self.handoff.anchor_observed={i for i,tid in enumerate(self.tracker.byte_track_ids) if tid is not None}
 
     def _active_objects(self, objects, now):
         """ROI外只接受能关联到当前已编号槽的候选，其他外部槽不参与。"""
@@ -1389,8 +1405,7 @@ class RoiGroupSequence:
         for i, obj in reliable.items():
             tid = obj.get('track_id')
             if (tid is None or tid != tracker.byte_track_ids[i]
-                    or obj.get('detection_source') == 'local_crop'
-                    or self.independent_turn_enabled and tid in self.turn_monitor.closed_tracks):
+                    or obj.get('detection_source') == 'local_crop'):
                 continue
             point = np.asarray(obj['center'], dtype=float)
             state = obj['class_name']
@@ -1411,14 +1426,16 @@ class RoiGroupSequence:
         if completed != {1, 2, 3, 4}:
             self._rotation_candidate = None
             self._rotation_history.clear()
-            return []
+            return ([slot_id-1 for slot_id in self.handoff.support]
+                    if self.identity_handoff_enabled and tracker.identity_lost and self.handoff.ready else [])
         pairs = [(i, j) for i in vectors for j in vectors if i < j
                  and 1/3 <= np.linalg.norm(vectors[i])/np.linalg.norm(vectors[j]) <= 3
                  and np.dot(vectors[i], vectors[j]) >= .5*np.linalg.norm(vectors[i])*np.linalg.norm(vectors[j])]
         if not pairs:
             self._rotation_candidate = None
             self._rotation_history.clear()
-            return []
+            return ([slot_id-1 for slot_id in self.handoff.support]
+                    if self.identity_handoff_enabled and tracker.identity_lost and self.handoff.ready else [])
         pair = next((p for p in pairs if self._rotation_candidate is not None
                      and tuple(tracker.byte_track_ids[i] for i in p) == self._rotation_candidate[0]), pairs[0])
         ids = tuple(tracker.byte_track_ids[i] for i in pair)
@@ -1446,17 +1463,24 @@ class RoiGroupSequence:
         self._completed_exit_counts = {}
         if not self.enabled:
             return True
-        if self.independent_turn_enabled and self._waiting_first_load_operation():
-            return True
         if self.anchor is None:
             self._arm(now)
         # 单点规则一旦触发，后续漏检不能把退出状态改成身份不确定；
         # 当前组已经由真实越界点确认，等待退出确认时间后关闭即可。
         if self.exit_min_slots == 1 and self.state == "exiting":
             return False
-        if tracker.identity_lost:
+        if (self.identity_handoff_enabled and self.handoff.identity==(tracker.phase,tracker.group_id)
+                and not self.handoff.armed):
+            self.inside_seen.clear();self.crossed.clear()
+            return True
+        handoff_ready = (self.identity_handoff_enabled and self.handoff.ready
+                         and self.rotation_exit_enabled
+                         and not (tracker.phase=='unload' and tracker.group_id==5 and self.auto_load_after_unload))
+        if tracker.identity_lost and not handoff_ready:
             self.state = "identity_uncertain"
             return False
+        if handoff_ready and self.state=='identity_uncertain':
+            self.state='active'
         hands = self._hands
         reliable = {i: candidates[col] for i,col in matches.items()
                     if not candidates[col]["conflict"] and not tracker._occluded(candidates[col],hands)}
@@ -1482,9 +1506,6 @@ class RoiGroupSequence:
                          and e.get("to") == target} == {1, 2, 3, 4})
         # 每槽须真实看见过边界内、随后又真实看见边界外；预测点不能算越界。
         for i,obj in reliable.items():
-            if (self.independent_turn_enabled
-                    and obj.get('track_id') in self.turn_monitor.closed_tracks):
-                continue  # Reused old tails cannot independently close another group.
             point = np.asarray(obj["center"])
             distance = self._distance(point)
             if distance >= self.margin:
@@ -1509,12 +1530,17 @@ class RoiGroupSequence:
                                            "completed_boundary": True}
         # 缺失只能保留已有越界证据；从未实际越界的漏检不会增加计数。
         self.crossed = {i:c for i,c in self.crossed.items() if now-c["at"] <= 4.0}
-        if self.independent_turn_enabled and not self.turn_monitor.moving:
-            self.crossed.clear()
 
         # 简化换组规则：配置为一个点时，任意一个已编号槽的真实中心越出
         # ROI 就立即进入退出状态，不再等待整组运动或多个槽同时越界。
         if self.exit_min_slots == 1:
+            if self.identity_handoff_enabled and self.crossed and not self.handoff.moving:
+                deltas = [np.asarray(o['center'])-self.anchor_points[i] for i,o in reliable.items()]
+                coherent = any(np.linalg.norm(a)>=2*self.margin and np.linalg.norm(b)>=2*self.margin
+                    and np.dot(a,b)>=.5*np.linalg.norm(a)*np.linalg.norm(b)
+                    for a,b in combinations(deltas,2))
+                if not coherent:
+                    self.crossed.clear()
             rotation_slots = self._rotation_exit_support(tracker, reliable, now) if not self.crossed else []
             if self.state == "active" and (self.crossed or rotation_slots):
                 self.state = "exiting"
@@ -1598,14 +1624,16 @@ class RoiGroupSequence:
         return False
 
     def _close(self, now):
-        if self.independent_turn_enabled:
-            ids = (self.tracker.byte_track_ids if self.tracker.points is not None
-                   else self.tracker._entry_track_ids)
-            tails = [tid for tid,record in self._group_roi_tracks.get(
-                (self.tracker.phase,self.tracker.group_id),{}).items()
-                if record['inside_frames']>=self.transition_quarantine_min_frames]
-            self.turn_monitor.retire(list(ids)+tails+self.turn_monitor.diagnostic.get('support_track_ids',[]),now)
-        self.turn_monitor.reset()
+        if self.identity_handoff_enabled:
+            identity=(self.tracker.phase,self.tracker.group_id)
+            if identity in self._handoff_closed_sources:
+                return False
+            self._handoff_closed_sources.add(identity)
+            if self.handoff.identity!=identity and self.tracker.reference_points is not None:
+                self.handoff.bind(identity,self.tracker.reference_points,self.tracker.byte_track_ids,now)
+            self._pending_handoff=self.handoff.close(self._exit_reason,now)
+            if self._pending_handoff is not None:
+                self._group_events.append(dict(type='handoff_opened',**self._pending_handoff))
         self._finish_departing_load(now)
         self._finish_transition_load_review(now)
         review_unload = self.tracker.points is not None and bool(self.tracker.pending_unload_reversals())
@@ -1654,7 +1682,7 @@ class RoiGroupSequence:
             self.departing_group_id, self.departing_phase = self.tracker.group_id, self.tracker.phase
         self.closed_at = now
         self.departed_points = np.asarray(self.tracker._entry_points if self.tracker.points is None
-                                          else self.tracker.reference_points).reshape(-1,2).copy()
+                                          else self.tracker.reference_points).copy()
         self.departed_velocity = np.zeros(2)
         if len(self.center_history) >= 2:
             t0, c0 = self.center_history[0]
@@ -1674,6 +1702,7 @@ class RoiGroupSequence:
             self.pending_tracker = self._new_tracker(self.tracker.group_id+1,entry=True)
         # 旧组已关闭，永久隔离集合只对该组有效；下一组重新建立自己的集合。
         self._outside_mapping_quarantine_track_ids.clear()
+        return True
 
     def _refresh_closed_group(self, tracker, now, reason):
         record = next(g for g in self.closed_groups
@@ -1819,15 +1848,11 @@ class RoiGroupSequence:
         # 旧组的局部补检不能在同帧换组后成为下一组的新轨迹。
         objects = [o for o in objects if o.get("detection_source") != "local_crop"]
         tracker = self.tracker if self.state == "entering" else self.pending_tracker
-        selected = self._select_stopped_entry_group(objects,tracker,now)
-        if selected is not None:
-            return selected,None
         # 即使空间隔离或退出几何已超时，旧组归属和被隔离的ID仍须过滤。
         raw = objects
         objects = self._exclude_departing(objects, now)
         admitted = self._admit_entry_objects(self._exclude_transition_quarantine(objects, now), tracker, now)
         admitted = self._reuse_excluded_by_template(raw, admitted, tracker, now)
-        admitted = self._recover_excluded_near_prediction(raw, admitted, tracker, now)
         recovered = None
         if self._transition_entry_track is not None:
             track_id = self._transition_entry_track[0]
@@ -1843,247 +1868,81 @@ class RoiGroupSequence:
             admitted.append(recovered)
         return admitted, recovered
 
-    def _select_stopped_entry_group(self, objects, tracker, now):
-        """Review raw real observations before any old/new identity filters."""
-        if not self.stopped_group_selection_enabled or tracker.points is not None:
-            return None
-        identity = (tracker.phase,tracker.group_id)
-        if not self._observations_enabled:
-            self._stopped_group_reviews = {k:v for k,v in self._stopped_group_reviews.items() if k[0]!=identity}
-            return None
-        calibration = self.load_numbering_calibration
-        variants = []
-        if tracker.phase=='unload':
-            samples = self._unload_layouts.get(1)
-            reference = np.median(samples,axis=0) if samples else next(
-                (p for gid,p in tracker._s4_reference_layouts if gid==1),None)
-            if reference is not None:variants.append(('unload_g1',reference))
-        elif self._g1_load_layout is not None:
-            variants.append(('load_g1',self._g1_load_layout))
-        elif (tracker._load_numbering_reference is not None and calibration is not None
-                and tracker.machine_center is not None):
-            modes = [('calibrated',calibration.rotation_degrees)]
-            if calibration.same_pose_enabled:modes.append(('same_pose',0.))
-            for mode,degrees in modes:
-                if calibration.rotation_mode not in (None,mode):continue
-                variants.append((mode,calibration.rotate_about_machine(
-                    tracker._load_numbering_reference,tracker.machine_center,degrees)))
-        if not variants:
-            self._stopped_group_diagnostic = dict(status='no_phase_template')
-            return None
-        # Geometric duplicate handling deliberately ignores track ownership.
-        real = []
-        for obj in sorted(objects,key=lambda o:o.get('confidence',0),reverse=True):
-            if (obj['class_name'] not in SLOT_STATES or obj.get('track_id') is None
-                    or obj.get('detection_source')=='local_crop'):
-                continue
-            box = np.asarray(obj['xyxy'],dtype=float)
-            candidate = {**obj,'center':(box[:2]+box[2:])/2,'conflict':False}
-            # Hand occlusion still pauses visual state confirmation. A stable
-            # real detector box may nevertheless support the carrier geometry.
-            if self._distance(candidate['center'])<0:continue
-            duplicate = next((o for o in real if box_iou(box,o['xyxy'])>.85
-                or box_containment(box,o['xyxy'])>=.9),None)
-            if duplicate is not None:
-                if (obj['class_name']!=duplicate['class_name']
-                        and duplicate['confidence']-obj['confidence']<tracker.conflict_margin):
-                    duplicate['conflict']=True
-            else:real.append(candidate)
-        real = [o for o in real if not o['conflict']]
-        if len(real)<3:
-            self._stopped_group_reviews = {k:v for k,v in self._stopped_group_reviews.items() if k[0]!=identity}
-            self._stopped_group_diagnostic = dict(status='two_point_path',candidate_count=len(real))
-            return None
-        ready,diagnostics = [],[]
-        for name,reference in variants:
-            review = self._stopped_group_reviews.setdefault((identity,name),StoppedGroupReview())
-            match = review.update(reference,real,now,pose_gate=self.entry_match_distance_px*1.5,
-                fit_ratio=self.entry_stability_ratio,calibration=calibration,
-                stable_seconds=max(tracker.geometry_initialization_seconds,
-                    (tracker.unload_entry_numbering_seconds or 0) if tracker.phase=='unload' else 0),
-                minimum_frames=tracker.initialization_frames,stability_ratio=self.entry_stability_ratio,
-                operation_progress=self._entry_progress,entry_fraction=self.entry_birth_fraction)
-            diagnostics.append(dict(reference=name,**review.diagnostic))
-            if match is not None and not (name=='same_pose' and len(match.measured)<4):
-                ready.append((match,name))
-        self._stopped_group_diagnostic = dict(status='reviewing',variants=diagnostics)
-        nonslots = [o for o in objects if o['class_name'] not in SLOT_STATES]
-        if not ready:
-            supported = [d for d in diagnostics if d['reference']!='same_pose'
-                         or len(d.get('measured_slot_ids',()))==4]
-            if all(d['status'] not in ('matched','confirming_stop','stopped_group',
-                                      'ambiguous_template_groups') for d in supported):
-                # A phase template can be unavailable at the current pose. Do
-                # not swallow an entire carrier while waiting for that pose.
-                self._stopped_group_diagnostic['status']='existing_initialization_path'
-                return None
-            return nonslots
-        ready.sort(key=lambda item:item[0].error_ratio)
-        if len(ready)>1 and ready[1][0].error_ratio-ready[0][0].error_ratio<self.entry_stability_ratio*.2:
-            self._stopped_group_diagnostic['status']='ambiguous_phase_pose'
-            return nonslots
-        match,name = ready[0]
-        selected = [o for o in match.observations if o is not None]
-        view = tracker._provisional or tracker
-        existing = view.byte_track_ids if view.points is not None else view._entry_track_ids
-        reset = set()
-        for obj in selected:
-            record = self.track_store.tracks.get(obj['track_id'])
-            if record is not None and record['owner'] not in (None,identity,*self.track_store.closed):
-                self._stopped_group_diagnostic['status']='waiting_for_old_group_close'
-                return nonslots
-        if ({tid for tid in existing if tid is not None}<={o['track_id'] for o in selected}
-                and all(self.track_store.owner(o['track_id']) in (None,identity) for o in selected)):
-            # Merely adding visible support does not require reconstruction.
-            # Let normal initialization retain its geometry and early contact.
-            self._stopped_group_diagnostic.update(status='existing_members_verified',reference=name)
-            return [*nonslots,*selected]
-        for row,obj in enumerate(match.observations):
-            if obj is None:continue
-            tid = obj['track_id'];record = self.track_store.tracks[tid]
-            if record['owner'] not in (None,identity):
-                self.track_store.split_reused_id(tid,record,row+1,now,now,method='stopped_template_group')
-                reset.add(tid)
-            elif self.closed_at is not None:
-                record['imported'].update(i for i,e in enumerate(record['events'])
-                                          if e['confirmed_at']<self.closed_at)
-            self.track_store.bind(tid,identity,row+1)
-            self._transition_quarantine_track_ids.discard(tid)
-            self._transition_recheck_ids.discard(tid)
-            self._outside_mapping_quarantine_track_ids.discard(tid)
-            tracker._provisional_quarantined_track_ids.discard(tid)
-            self._track_rejections.pop(tid,None)
-        if name in ('calibrated','same_pose'):
-            calibration.rotation_mode = name
-            calibration.rotation_mode_diagnostic = dict(status='locked',mode=name,locked_at=now,
-                source='stopped_template_group',measured_support=len(match.measured))
-        self._deferred_new_events.extend(tracker.initialize_selected_group(match,now,reset_track_ids=reset,
-                                                                           segment_start=self.closed_at))
-        self._stopped_group_diagnostic.update(status='committed',reference=name,
-            track_ids=list(tracker.byte_track_ids),inferred_slot_ids=tracker.initialization['inferred_slot_ids'])
-        self._group_events.append(dict(type='stopped_template_group_selected',at=now,
-            phase=tracker.phase,group_id=tracker.group_id,**self._stopped_group_diagnostic))
-        return [*nonslots,*selected]
+    def _candidate_carrier(self, objects, tracker, reference):
+        """Compare current measured carrier groups without consulting BT ownership."""
+        real=[o for o in tracker._candidates(objects) if o.get('track_id') is not None
+              and not o['conflict'] and o.get('detection_source')!='local_crop'
+              and self._distance(o['center'])>=0]
+        if reference is None or not 3<=len(real)<=6:
+            return None,'insufficient_carrier_geometry'
+        if len({o['track_id'] for o in real})!=len(real):
+            return None,'ambiguous_carrier_ids'
+        reference=np.asarray(reference,dtype=float)
+        for count in (4,3):
+            groups={}
+            for measured in combinations(real,count):
+                points=np.asarray([o['center'] for o in measured],dtype=float)
+                layouts=[points] if count==4 else [np.vstack((points,q))
+                    for q in infer_fourth_parallelogram_candidates(points)]
+                for layout in layouts:
+                    if not valid_slot_geometry(layout) or any(self._distance(q)<0 for q in layout):
+                        continue
+                    progress=self._entry_progress(layout.mean(0))
+                    if progress is not None and progress>self.entry_birth_fraction:
+                        continue
+                    match=tracker._match_layout_order(reference,layout,minimum_score=.8,minimum_gap=.2)
+                    if match is None:continue
+                    order,score=match
+                    ordered=layout[order]
+                    roles=[i for i,j in enumerate(order) if j<count]
+                    transform=_similarity(reference[roles],ordered[roles],scale_bounds=(.5,2.))
+                    if transform is None:continue
+                    matrix,shift=transform
+                    spacing=np.min(np.linalg.norm(ordered[:,None]-ordered[None,:],axis=2)[np.triu_indices(4,1)])
+                    error=float(np.max(np.linalg.norm(reference[roles] @ matrix+shift-ordered[roles],axis=1)))
+                    if error>max(2.,spacing*self.entry_stability_ratio):continue
+                    key=frozenset(o['track_id'] for o in measured)
+                    proposal=dict(objects=[measured[int(j)] if j<count else None for j in order],
+                        layout=ordered,fit_error_px=error,spacing=spacing,score=score)
+                    if key not in groups or score>groups[key]['score']:groups[key]=proposal
+            if groups:
+                return (next(iter(groups.values())),'matched') if len(groups)==1 else (None,'ambiguous_carriers')
+        return None,'no_carrier_template_match'
 
-    def _recover_excluded_near_prediction(self, raw, admitted, tracker, now):
-        """Offer one uniquely supported excluded real box to normal slot association."""
-        previous, self._prediction_candidate_reviews = self._prediction_candidate_reviews, {}
-        if (not self._observations_enabled or tracker.identity_lost
-                or self.state in ('exiting', 'identity_uncertain', 'sequence_complete')
-                or tracker.freeze_completed_load_bindings()):
-            return admitted
-        identity = (tracker.phase, tracker.group_id)
-        view = tracker._provisional or tracker
-        if view.identity_lost:
-            return admitted
-        formal = tracker.points is not None
-        points = view.points if view.points is not None else view._entry_points
-        ids = list(view.byte_track_ids if view.points is not None else view._entry_track_ids)
-        predicted = ({i for i,s in enumerate(view.slots) if s.geometry_inferred}
-                     if view.points is not None else set(view._entry_inferred_indices))
-        if points is None or len(points) != 4:
-            contact = tracker.two_point_hand_contact
-            prediction = None if contact is None else contact.prediction
-            if (prediction is None or contact.reference_roles is None
-                    or now-prediction.measured_at > .25):
-                return admitted
-            points, ids, predicted = prediction.layout, [*contact.pair, None, None], {2,3}
-        predicted = {i for i in predicted if ids[i] is None}
-        if formal:
-            predicted -= {e['slot_id']-1 for e in tracker.events if e.get('expected_action')
-                          and e.get('action')==tracker.phase}
-        if not predicted or not valid_slot_geometry(points):
-            return admitted
-        ordinary = tracker._candidates(admitted)
-        by_id = {o['track_id']:o for o in ordinary if o.get('track_id') is not None}
-        if len(by_id)!=sum(o.get('track_id') is not None for o in ordinary):
-            return admitted
-        support = [i for i,tid in enumerate(ids) if tid is not None and tid in by_id]
-        if len(support) not in (2,3) or any(by_id[ids[i]]['conflict']
-                or by_id[ids[i]].get('detection_source') == 'local_crop'
-                or tracker._occluded(by_id[ids[i]],self._hands) for i in support):
-            return admitted
-        source = np.asarray(points,dtype=np.float32)
-        measured = np.asarray([by_id[ids[i]]['center'] for i in support],dtype=np.float32)
-        matrix,_ = cv2.estimateAffinePartial2D(source[support],measured,method=cv2.LMEDS)
-        gate = tracker._point_tracking_gate or tracker._entry_gate or self.entry_match_distance_px
-        if matrix is None:
-            return admitted
-        scale = np.linalg.norm(matrix[:,0])
-        projected = source @ matrix[:,:2].T+matrix[:,2]
-        if not .8<=scale<=1.2 or max(np.linalg.norm(projected[support]-measured,axis=1))>max(2.,gate*.4):
-            return admitted
-        choices = {i:[] for i in predicted}
-        for obj in tracker._candidates(raw):
-            tid = obj.get('track_id')
-            record = self.track_store.tracks.get(tid)
-            if (tid is None or tid in by_id or record is None or obj['conflict']
-                    or obj.get('detection_source') == 'local_crop' or tracker._occluded(obj,self._hands)
-                    or self._distance(obj['center'])<0 or tid in self._outside_mapping_quarantine_track_ids
-                    or (tracker.phase=='unload' and self._in_unload_entry_upper_right_band(obj['center']))
-                    or record['owner'] not in (None,identity,*self.track_store.closed)
-                    or (record['owner']==identity and record['slot_id'] is not None)):
-                continue
-            if (tid not in tracker._provisional_quarantined_track_ids
-                    and self._track_rejections.get(tid) not in ('previous_group_track',
-                        'transition_roi_quarantine','new_track_outside_entry_region','group_geometry_mismatch')):
-                continue
-            distances = np.linalg.norm(projected-obj['center'],axis=1)
-            row = int(np.argmin(distances))
-            revised = projected.copy();revised[row] = obj['center']
-            if (row in predicted and distances[row]<=gate
-                    and sum(np.isclose(distances,distances[row]))==1 and valid_slot_geometry(revised)
-                    and tracker._slot_ring(revised)==tracker._slot_ring(projected)):
-                choices[row].append(obj)
-        ready = []
-        for row,options in sorted(choices.items()):
-            # An ordinary candidate already near this slot gets the normal path.
-            if any(o.get('track_id') not in ids and np.linalg.norm(
-                    np.asarray(o['center'])-projected[row])<=gate for o in ordinary):
-                continue
-            fresh = [o for o in options if self.track_store.owner(o['track_id']) in (None,identity)]
-            options = fresh or options
-            if len(options)!=1:
-                continue
-            obj = options[0]
-            key = (identity,row,obj['track_id'],tuple(ids[i] for i in support))
-            pose = np.vstack((measured,obj['center']))
-            review = previous.get(key)
-            tolerance = min(np.linalg.norm(a-b) for i,a in enumerate(pose) for b in pose[i+1:])*tracker.initialization_stability_ratio
-            if (review is None or now-review['at']>.25
-                    or max(np.linalg.norm(pose-review['pose'],axis=1))>tolerance):
-                review = dict(since=now,count=0,pose=pose.copy())
-            review.update(at=now,count=review['count']+1)
-            self._prediction_candidate_reviews[key] = review
-            if (review['count']>=max(3,tracker.initialization_frames)
-                    and now-review['since']+1e-9>=tracker.geometry_initialization_seconds):
-                ready.append((row,obj))
-        if not ready:
-            return admitted
-        row,obj = ready[0]  # Recover the third real support before the next slot.
-        tid = obj['track_id']
-        reason = self._track_rejections.get(tid,'initialization_quarantine')
-        self.track_store.split_reused_id(tid,self.track_store.tracks[tid],row+1,now,now,
-                                        method='excluded_box_near_prediction')
-        self.track_store.bind(tid,identity)
-        self._transition_quarantine_track_ids.discard(tid)
-        self._transition_recheck_ids.discard(tid)
-        tracker._provisional_quarantined_track_ids.discard(tid)
-        view._provisional_quarantined_track_ids.discard(tid)
-        self._track_rejections.pop(tid,None)
-        self._group_events.append(dict(type='excluded_box_admitted_near_prediction',at=now,
-            phase=tracker.phase,group_id=tracker.group_id,track_id=tid,
-            slot_id=row+1 if formal else None,previous_rejection=reason,
-            support_track_ids=[ids[i] for i in support]))
-        return [*admitted,obj]
+    def _observe_handoff(self, objects, now, enabled):
+        tracker=self.tracker
+        if (not self.identity_handoff_enabled or tracker.points is None
+                or self.state not in ('active','identity_uncertain','initializing')
+                or self._initial_g1_waiting_for_unload()):return
+        identity=(tracker.phase,tracker.group_id)
+        self.handoff.bind(identity,tracker.reference_points,tracker.byte_track_ids,now)
+        candidates=[o for o in tracker._candidates(objects) if o.get('track_id') is not None
+            and not o['conflict'] and o.get('detection_source')!='local_crop'
+            and not tracker._occluded(o,self._hands) and self._distance(o['center'])>=-self.buffer_px]
+        def in_operation(center):
+            progress=self._entry_progress(center)
+            return self._distance(center)>=0 and (progress is None or progress<=self.entry_birth_fraction)
+        def entry_layout():
+            proposal,_=self._candidate_carrier(objects,tracker,self.handoff.anchor)
+            return None if proposal is None else proposal['layout']
+        self.handoff.observe(candidates,now,self.entry_match_distance_px,enabled=enabled,
+            direction=self.configured_direction,in_operation=in_operation,entry_layout=entry_layout)
+        if self._pending_handoff is not None and self.handoff.armed and not self.handoff.closed:
+            self._group_events.append({**self._pending_handoff,'type':'handoff_confirmed',
+                'phase':identity[0],'group_id':identity[1],'target_phase':identity[0],
+                'target_group_id':identity[1],'confirmed_at':now})
+            self._pending_handoff=None
 
     def _reuse_excluded_triplet(self, admitted, tracker, ordinary, excluded, reference, numbering, now):
-        """Restore a third real unload slot after two consecutive unique matches."""
+        """Restore a third real slot against this phase's template in two unique matches."""
         previous, self._excluded_triplet_review = self._excluded_triplet_review, None
         identity = (tracker.phase, tracker.group_id)
         support_ids = tuple(obj['track_id'] for obj in ordinary)
         established = {tid for i, tid in enumerate(tracker._entry_track_ids)
                        if tid is not None and i not in tracker._entry_inferred_indices}
+        expired = {tid for tid, seen in zip(tracker._entry_track_ids, tracker._entry_seen_at)
+                   if tracker.phase == 'load' and tid not in support_ids
+                   and now-seen > tracker.lost_seconds}
 
         def reliable(obj):
             record = self.track_store.tracks[obj['track_id']]
@@ -2092,14 +1951,19 @@ class RoiGroupSequence:
                     and now-record['reliable_since']+1e-9 >= tracker.initialization_seconds
                     and not tracker._occluded(obj, self._hands))
 
-        if (established != set(support_ids) or not all(reliable(obj) for obj in ordinary)
+        if (established-expired != set(support_ids) or not all(reliable(obj) for obj in ordinary)
                 or any(self.track_store.tracks[tid].get('template_reuse_identity') == identity
                        for tid in support_ids)):
             return None
         excluded = [obj for obj in excluded if reliable(obj)
-                    and not self._in_unload_entry_upper_right_band(obj['center'])]
+                    and (tracker.phase != 'unload'
+                         or not self._in_unload_entry_upper_right_band(obj['center']))]
+        matching_calibration = self.load_numbering_calibration
         match, reason = match_excluded_triplet(ordinary, excluded, reference, numbering,
-                                              self.contour, fit_ratio=self.entry_stability_ratio)
+            self.contour, fit_ratio=(matching_calibration.triplet_maximum_error_ratio
+                                    if matching_calibration is not None else None),
+            limits=(matching_calibration.same_phase_limits if matching_calibration is not None else None),
+            calibration=tracker._load_perspective_numbering if tracker.phase == 'load' else None)
         diagnostic = dict(status=reason, stable_frames=0, required_frames=2)
         self._excluded_template_diagnostic = diagnostic
         tracker.initialization['excluded_triplet_recovery'] = diagnostic
@@ -2113,7 +1977,8 @@ class RoiGroupSequence:
             diagnostic['status'] = 'incompatible_three_point_prediction'
             return None
         layout = np.vstack((measured, predicted))
-        ordering = tracker._numbering_order_with_predicted_s4(layout, {3})
+        ordering = (tracker._load_reference_order(layout, inferred_indices={3})
+                    if tracker.phase == 'load' else tracker._numbering_order_with_predicted_s4(layout, {3}))
         if (not valid_slot_geometry(layout) or ordering is None
                 or tuple(np.argsort(ordering)[:3]) != match['roles']):
             diagnostic['status'] = 'incompatible_three_point_numbering'
@@ -2128,10 +1993,13 @@ class RoiGroupSequence:
         count = previous['count']+1 if consecutive else 1
         self._excluded_triplet_review = dict(key=key, at=now, points=measured.copy(), count=count)
         diagnostic.update(status='confirming_triplet', stable_frames=count,
+            transform=match['transform_diagnostic'],
             support_track_ids=list(support_ids), track_id=candidate['track_id'],
             slot_ids=[role+1 for role in match['roles']], fit_error_px=match['fit_error_px'])
         if count < 2:
             return admitted
+        if expired:
+            tracker._expire_entry_tracks(now, excluded_track_ids=expired)
         tid = candidate['track_id']
         record = self.track_store.tracks[tid]
         if record['owner'] not in (None, identity):
@@ -2213,7 +2081,7 @@ class RoiGroupSequence:
                 'previous_group_track', 'transition_roi_quarantine')
             and self.track_store.owner(obj.get('track_id')) in (None, identity, *self.track_store.closed)
             and reliable(obj)]
-        if tracker.points is None and tracker.phase == 'unload' and len(normal) == len(ordinary) == 2:
+        if tracker.points is None and len(normal) == len(ordinary) == 2:
             triplet = self._reuse_excluded_triplet(
                 admitted, tracker, ordinary, excluded, reference, numbering, now)
             if triplet is not None:
@@ -2356,7 +2224,9 @@ class RoiGroupSequence:
                 for col, candidate in enumerate(candidates):
                     track_id = candidate.get('track_id')
                     if track_id is not None and old_id is not None:
-                        distances[row, col] = 0. if track_id == old_id else 1e6
+                        distances[row, col] = (np.linalg.norm(old_points[row]-candidate['center'])
+                            if self.identity_handoff_enabled and track_id==old_id else
+                            0. if track_id==old_id else 1e6)
                     elif track_id is not None:
                         # A new ID cannot become an old slot merely because it
                         # is nearby; changed IDs are handled only below when
@@ -2450,13 +2320,11 @@ class RoiGroupSequence:
         return result
 
     def _start_immediate_next(self, now, objects):
-        self._turn_entry_armed = False
-        self._turn_entry_pose = None
         previous_tracker = self.tracker
         self.departing_group_id = previous_tracker.group_id
         self.departing_phase = previous_tracker.phase
         self.departing_points = np.asarray(self.tracker._entry_points if self.tracker.points is None
-                                          else self.tracker.points).reshape(-1,2).copy()
+                                          else self.tracker.points).copy()
         self.departing_track_ids = list(previous_tracker.byte_track_ids if previous_tracker.points is not None
                                          else previous_tracker._entry_track_ids)
         # If the old S4 was inferred or never had a real ByteTrack ID, freeze
@@ -2476,8 +2344,7 @@ class RoiGroupSequence:
             if (self._distance(center) >= 0 and progress is not None and progress > self.entry_birth_fraction
                     and (obj.get('track_id') is None or self.track_store.owner(obj.get('track_id'))
                          == (previous_tracker.phase, previous_tracker.group_id))
-                    and (not len(self.departing_points)
-                         or np.min(np.linalg.norm(self.departing_points-center, axis=1)) > 2)):
+                    and np.min(np.linalg.norm(self.departing_points-center, axis=1)) > 2):
                 self.departing_points = np.vstack((self.departing_points, center))
                 self.departing_track_ids.append(obj.get('track_id'))
         self.departing_seen = np.full(len(self.departing_points), now)
@@ -2694,40 +2561,6 @@ class RoiGroupSequence:
             return result
         return None
 
-    def _waiting_first_load_operation(self):
-        tracker = self.tracker
-        events = list(tracker.events)+list(tracker._entry_events)
-        return (tracker.phase=='load' and tracker.group_id==1 and not any(
-            e.get('action')=='load' and e.get('expected_action') and not e.get('inferred') for e in events))
-
-    def _recover_current_identity(self, objects, now, enabled):
-        tracker = self.tracker
-        if not enabled or not tracker.identity_lost or tracker.points is None:
-            self._identity_recovery = None
-            return
-        candidates = tracker._candidates([o for o in objects if self.track_store.owner(o.get('track_id'))
-            in (None,(tracker.phase,tracker.group_id))])
-        gate = tracker._point_tracking_gate or tracker._spacing()*tracker.match_distance_ratio
-        matches = tracker._associate(candidates,gate)
-        reliable = {i:c for i,c in matches.items() if not candidates[c]['conflict']
-                    and not tracker._occluded(candidates[c],self._hands)
-                    and np.linalg.norm(tracker.reference_points[i]-candidates[c]['center'])<=gate}
-        if len(reliable)<3:
-            self._identity_recovery = None
-            return
-        key = tuple((i,candidates[c].get('track_id')) for i,c in sorted(reliable.items()))
-        old,count = self._identity_recovery or (None,0)
-        count = count+1 if key==old else 1
-        self._identity_recovery = key,count
-        if count < max(2,tracker.initialization_frames):
-            return
-        tracker.identity_lost = False
-        tracker.last_geometry_time = now
-        self.state = 'active'
-        self._identity_recovery = None
-        self._group_events.append(dict(type='group_identity_recovered',group_id=tracker.group_id,
-            phase=tracker.phase,at=now,support_track_ids=[tid for _,tid in key]))
-
     def update(self, objects, now, *, observations_enabled=True, s4_position_candidates=(),
                load_support_resolver=None, entry_load_reach_hand=None, entry_position_candidates=(),
                initial_edge_candidates=()):
@@ -2740,53 +2573,6 @@ class RoiGroupSequence:
         self._track_rejections = {}
         self._observations_enabled = observations_enabled
         self._hands = [o for o in objects if o["class_name"] == "hand"]
-        if self.independent_turn_enabled and self.enabled and self.state != 'sequence_complete':
-            self.turn_monitor.observe_closed_tracks(self.tracker._candidates(objects),now)
-            motion_objects = [o for o in objects if self.track_store.owner(o.get('track_id'))
-                              in (None, (self.tracker.phase,self.tracker.group_id))]
-            candidates = self.tracker._candidates(motion_objects)
-            candidates = [o for o in candidates if not self.tracker._occluded(o,self._hands)]
-            # Incoming motion belongs to the preceding turn. An unnumbered
-            # segment becomes independently countable only after it has its
-            # own stationary real support, even if numbering never succeeds.
-            if self.state=='entering' and not self._turn_entry_armed:
-                fresh = [o for o in candidates if self._distance(o['center'])>=self.margin
-                         and o['track_id'] not in self.turn_monitor.closed_tracks]
-                ids = tuple(sorted(o['track_id'] for o in fresh))
-                points = np.asarray([o['center'] for o in sorted(fresh,key=lambda o:o['track_id'])])
-                old = self._turn_entry_pose
-                if len(ids)>=3 and old is not None and old[0]==ids and np.max(
-                        np.linalg.norm(points-old[2],axis=1))<=self.entry_match_distance_px*self.entry_stability_ratio:
-                    if now-old[1]+1e-9>=max(self.entry_seconds,self.rotation_exit_boundary_confirm_seconds):
-                        self._turn_entry_armed=True
-                        self.turn_monitor.reset()
-                else:
-                    self._turn_entry_pose=(ids,now,points)
-                turn = None
-            else:
-                turn = self.turn_monitor.update(candidates,now,observations_enabled)
-            if turn is not None and self._waiting_first_load_operation():
-                # Grinding/repositioning before the first load is not another
-                # carrier's operation. Discard only that uncommitted candidate.
-                self.turn_monitor.retire(self.tracker.byte_track_ids,now)
-                self.tracker = self._new_tracker(1,entry=True,phase='load')
-                self.tracker.start_incremental_entry(self.entry_match_distance_px)
-                self.state='entering'
-                self._turn_entry_armed=False
-                self._turn_entry_pose=None
-                self._g1_load_layout_samples.clear()
-                self._group_events.append(dict(type='group_candidate_discarded',group_id=1,
-                    phase='load',at=now,reason='turn_before_first_load_operation'))
-            elif turn is not None and not self._initial_g1_waiting_for_unload():
-                self._group_events.append(dict(type='physical_turn_confirmed',
-                    group_id=self.tracker.group_id,phase=self.tracker.phase,at=now,**turn))
-                self._exit_reason = 'independent_carrier_turn'
-                self._required_crossings = 0
-                self._arm_transition_quarantine(objects,now)
-                self._close(now)
-                if self.state != 'sequence_complete':
-                    self._start_immediate_next(now,objects)
-            self._recover_current_identity(objects,now,observations_enabled)
         self._entry_load_reach_hand = entry_load_reach_hand
         audit_objects = objects
         if observations_enabled:
@@ -2814,6 +2600,7 @@ class RoiGroupSequence:
                 reentry_allowed=lambda center: self._distance(center) >= self.margin and (
                     self._entry_progress(center) is None
                     or self._entry_progress(center) <= self.entry_birth_fraction))
+        self._observe_handoff(objects,now,observations_enabled)
         self._review_departing_unloads(objects, now, observations_enabled)
         if not discarded_initial_candidate and self.state == "entering":
             result = self._update_immediate_entry(objects, now, observations_enabled,
@@ -2831,7 +2618,6 @@ class RoiGroupSequence:
             active = self._active_objects(self._exclude_transition_quarantine(
                 self._exclude_departing(objects, now), now), now)
             active = self._reuse_excluded_by_template(objects, active, self.tracker, now)
-            active = self._recover_excluded_near_prediction(objects, active, self.tracker, now)
             initial = [o for o in active if o["class_name"] not in SLOT_STATES or o.get('initial_edge_slot') or self._distance(
                 ((o["xyxy"][0]+o["xyxy"][2])/2,(o["xyxy"][1]+o["xyxy"][3])/2)) >= 0]
             position_candidates = ()
@@ -2860,8 +2646,8 @@ class RoiGroupSequence:
                 reviewed = self.tracker.finish_s4_unload_review(now)
                 if reviewed:
                     result = {**result, **self.tracker.snapshot(), "new_events": result["new_events"] + reviewed}
-                self._close(now)
-                if self.exit_min_slots == 1 and self.state != "sequence_complete":
+                closed=self._close(now)
+                if closed is not False and self.exit_min_slots == 1 and self.state != "sequence_complete":
                     closing_events = result["new_events"]
                     self._start_immediate_next(now, objects)
                     result = self._update_immediate_entry(objects, now, observations_enabled,
@@ -2869,18 +2655,6 @@ class RoiGroupSequence:
                     result["new_events"] = closing_events + result["new_events"]
         if result is None:
             result = {**self.tracker.snapshot(),"new_events": []}
-        if self.independent_turn_enabled and self._g1_waiting_event:
-            tracker = self.tracker._provisional or self.tracker
-            first = next((e for e in tracker.events if e.get('action')=='unload'
-                          and e.get('expected_action')),None)
-            if first is not None and first.get('inferred'):
-                before = list(tracker.events)
-                self.tracker._review_initial_unload(tracker)
-                removed = {(e['slot_id'],e['action'],e['confirmed_at']) for e in before if e not in tracker.events}
-                self._g1_pending_events = [e for e in self._g1_pending_events
-                    if (e['slot_id'],e['action'],e['confirmed_at']) not in removed]
-                result['new_events'] = [e for e in result['new_events']
-                    if (e['slot_id'],e['action'],e['confirmed_at']) not in removed]
         g1_waiting_before_release = self._g1_waiting_event
         result = self._release_initial_g1_event_gate(result)
         if (g1_waiting_before_release and not self._g1_waiting_event
@@ -2904,7 +2678,7 @@ class RoiGroupSequence:
             if edge_events:
                 result = {**result, **self.tracker.snapshot(), 'new_events': result['new_events'] + edge_events}
         if self.use_previous_s4_layouts or self.load_numbering_calibration is not None:
-            self._record_unload_layout(result, now)
+            self._record_unload_layout(result, now, objects)
         self._record_g1_load_layout(result, now)
         result["new_events"] = list(result.get("new_events", [])) + deepcopy(self._deferred_new_events)
         self.all_events.extend(deepcopy(result["new_events"]))
@@ -2940,13 +2714,13 @@ class RoiGroupSequence:
 
     def metadata(self):
         preview_tracker = self.pending_tracker or self.tracker
-        return {**({'physical_turn':dict(self.turn_monitor.diagnostic)} if self.independent_turn_enabled else {}),
+        return {**({'identity_handoff':dict(self.handoff.diagnostic),
+                    'pending_handoff':deepcopy(self._pending_handoff)} if self.identity_handoff_enabled else {}),
                 **({'excluded_template_reuse': dict(self._excluded_template_diagnostic)}
                    if self.reuse_excluded_slot_templates else {}),
                 "group_assignment": "roi_exit_sequence" if self.enabled else "configured",
                 "group_status": self.state,"pending_group_id": self.pending_tracker.group_id
                     if self.pending_tracker is not None else None,
-                "stopped_group_selection": dict(self._stopped_group_diagnostic),
                 "s4_load_contact_review": ("suspected" if self._s4_load_hint else
                     "waiting_for_visual" if self.tracker.s4_load_contact_lookback is not None else None),
                 "three_point_preview": (preview_tracker.three_point_preview
