@@ -190,6 +190,120 @@ class ProvisionalCandidateReplacementTests(unittest.TestCase):
         self.assertIs(p.slots[1], original)
         self.assertTrue(original.load_contact_pending)
 
+    def wrong_corner(self):
+        parent, p, candidates = self.predicted(new_center=(200.,100.))
+        p.points[1] = p.reference_points[1] = [200.,300.]
+        parent.initialization['initial_centers_xy'] = p.points.tolist()
+        parent.machine_center = np.array([300.,300.])
+        return parent, p, candidates
+
+    def test_stable_real_quartet_can_correct_missing_corner_without_old_prediction_events(self):
+        parent, p, candidates = self.wrong_corner()
+        peers = [p.slots[i] for i in (0,2,3)]
+        for now in (0.,.1,.2):
+            matches, *_ = parent._reconcile_provisional_candidates(p,candidates,now,[])
+            self.assertNotIn(1,matches)
+        matches, *_ = parent._reconcile_provisional_candidates(p,candidates,.31,[])
+        self.assertEqual(candidates[matches[1]]['track_id'],90)
+        self.assertEqual(p.slots[1].confirmed,'unknown')
+        self.assertFalse(p.slots[1].load_contact_pending)
+        self.assertEqual([e['slot_id'] for e in p.events],[3])
+        self.assertTrue(all(slot is p.slots[i] for slot,i in zip(peers,(0,2,3))))
+        self.assertNotIn(90,parent._provisional_quarantined_track_ids)
+        self.assertEqual(parent.initialization['predicted_slot_quartet_review']['status'],'accepted')
+        self.assertEqual(parent.initialization['provisional_candidate_replacement']['reason'],'reviewed_real_quartet')
+        self.assertIsNone(parent._pending_numbering_order)
+
+    def test_real_quartet_review_does_not_accept_occluded_paused_or_extra_candidates(self):
+        for kind in ('occluded','paused','ambiguous','outside','disabled','old_owner'):
+            with self.subTest(kind=kind):
+                parent,p,candidates = self.wrong_corner()
+                hands = [dict(class_name='hand',confidence=.9,xyxy=[80,80,120,120])] if kind=='occluded' else []
+                if kind=='ambiguous':
+                    candidates += p._candidates([detection(2,'filled',track_id=91)])
+                if kind=='old_owner':
+                    parent.track_store=SimpleNamespace(owner=lambda tid: ('unload',0) if tid==90 else None)
+                roi=np.float32([[0,0],[150,0],[150,250],[0,250]]) if kind=='outside' else None
+                with patch.object(tracker_module.process_config,'PREDICTED_SLOT_QUARTET_REVIEW_ENABLED',kind!='disabled'):
+                    for now in (0.,.1,.2,.4):
+                        matches,*_ = parent._reconcile_provisional_candidates(p,candidates,now,hands,
+                            enabled=kind!='paused',roi_contour=roi)
+                self.assertNotIn(1,matches)
+                self.assertIsNone(p.byte_track_ids[1])
+
+    def test_real_quartet_review_restarts_after_candidate_changes(self):
+        parent,p,candidates = self.wrong_corner()
+        for now in (0.,.1,.2):
+            parent._reconcile_provisional_candidates(p,candidates,now,[])
+        candidates[1]['track_id']=91
+        matches,*_ = parent._reconcile_provisional_candidates(p,candidates,.31,[])
+        self.assertNotIn(1,matches)
+        self.assertEqual(parent.initialization['predicted_slot_quartet_review']['stable_frames'],1)
+
+    def test_quartet_jitter_restarts_geometry_frames_without_resetting_unbroken_identity_age(self):
+        parent,p,candidates = self.wrong_corner()
+        for now in (0.,.1):
+            parent._reconcile_provisional_candidates(p,candidates,now,[])
+        candidates[1]['center'] = [218.,100.]
+        matches,*_ = parent._reconcile_provisional_candidates(p,candidates,.2,[])
+        self.assertNotIn(1,matches)
+        self.assertEqual(parent.initialization['predicted_slot_quartet_review']['stable_frames'],1)
+        self.assertEqual(parent.initialization['predicted_slot_quartet_review']['candidate_set_since'],0.)
+        matches,*_ = parent._reconcile_provisional_candidates(p,candidates,.25,[])
+        self.assertNotIn(1,matches)
+        matches,*_ = parent._reconcile_provisional_candidates(p,candidates,.31,[])
+        self.assertIn(1,matches)
+
+    def joint_hypotheses(self):
+        parent,p,candidates = self.wrong_corner()
+        p.points[2] = p.reference_points[2] = [120.,80.]
+        parent._provisional_missing_since[2] = 0.
+        candidates[2]['track_id'] = 91
+        p.events.append(dict(slot_id=4,byte_track_id=4,action='unload',confirmed_at=.3))
+        return parent,p,candidates
+
+    def test_joint_review_replaces_expired_real_member_and_bad_corner_together(self):
+        parent,p,candidates = self.joint_hypotheses()
+        original_peers=[p.slots[i] for i in (0,3)]
+        for now in (1.3,1.4,1.5):
+            parent._reconcile_provisional_candidates(p,candidates,now,[])
+            self.assertEqual(p.byte_track_ids,[1,None,3,4])
+        matches,*_=parent._reconcile_provisional_candidates(p,candidates,1.61,[])
+        self.assertEqual(p.byte_track_ids,[1,90,91,4])
+        self.assertEqual(set(matches),{0,1,2,3})
+        self.assertEqual([e['slot_id'] for e in p.events],[4])
+        self.assertTrue(all(p.slots[i] is slot for i,slot in zip((0,3),original_peers)))
+        self.assertTrue(all(p.slots[i].confirmed=='unknown' for i in (1,2)))
+        review=parent.initialization['predicted_slot_quartet_review']
+        self.assertEqual(review['replacement_slot_indices'],[1,2])
+        self.assertEqual(len(review['member_replacements']),2)
+        self.assertEqual(review['member_replacements'][1]['from_track_id'],3)
+
+    def test_joint_review_waits_for_existing_real_id_recovery_window(self):
+        parent,p,candidates=self.joint_hypotheses()
+        for now in (.1,.2,.3,.5):
+            parent._reconcile_provisional_candidates(p,candidates,now,[])
+        self.assertEqual(p.byte_track_ids,[1,None,3,4])
+
+    def test_joint_review_short_gap_never_counts_a_held_quartet_as_new_measurement(self):
+        parent,p,candidates=self.joint_hypotheses()
+        parent._reconcile_provisional_candidates(p,candidates,1.3,[])
+        partial=candidates[:2]+candidates[3:]
+        parent._reconcile_provisional_candidates(p,partial,1.35,[])
+        self.assertTrue(parent.initialization['predicted_slot_quartet_review']['measurement_held'])
+        self.assertEqual(parent.initialization['predicted_slot_quartet_review']['stable_frames'],1)
+        for now in (1.4,1.61):
+            parent._reconcile_provisional_candidates(p,candidates,now,[])
+        self.assertEqual(p.byte_track_ids,[1,90,91,4])
+
+    def test_joint_review_expired_measurement_cannot_finish_rebuilding(self):
+        parent,p,candidates=self.joint_hypotheses()
+        parent._reconcile_provisional_candidates(p,candidates,1.3,[])
+        parent._reconcile_provisional_candidates(p,candidates[:2]+candidates[3:],1.6,[])
+        parent._reconcile_provisional_candidates(p,candidates,1.7,[])
+        self.assertEqual(p.byte_track_ids,[1,None,3,4])
+        self.assertEqual(parent.initialization['predicted_slot_quartet_review']['stable_frames'],1)
+
 
 if __name__ == '__main__':
     unittest.main()

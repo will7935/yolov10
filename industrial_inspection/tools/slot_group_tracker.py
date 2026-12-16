@@ -540,6 +540,7 @@ class SlotGroupTracker:
         self._provisional_last_real_centers = {}
         self._provisional_quarantined_track_ids = set()
         self._provisional_reidentification_events = []
+        self._predicted_quartet_review = None
         self.initialization = {"status": "waiting" if centers is None else "ready",
             "method": "yolo_box_centers" if centers is None else "provided_centers",
             "reason": "waiting_for_four_detections" if centers is None else "provided_centers",
@@ -2160,6 +2161,8 @@ class SlotGroupTracker:
             provisional_quarantined_track_ids=[],
             provisional_reidentification_events=[], provisional_candidate_replacement=None)
         self.initialization.pop('predicted_slot_binding_review', None)
+        self.initialization.pop('predicted_slot_quartet_review', None)
+        self._predicted_quartet_review = None
 
     def _provisional_recovery_limits(self, provisional):
         """Return the bounded pre-numbering ID recovery window and distance gate."""
@@ -2228,7 +2231,108 @@ class SlotGroupTracker:
                 'discarded_event_count': len(discarded), 'reason': reason}
         return True
 
-    def _reconcile_provisional_candidates(self, provisional, candidates, now, hands):
+    def _review_predicted_slot_quartet(self, provisional, candidates, matches, row, now, hands,
+                                       *, enabled, roi_contour):
+        """Review real geometry before replacing one or two provisional hypotheses."""
+        previous_diagnostic = self.initialization.pop('predicted_slot_quartet_review', None)
+        review = self._predicted_quartet_review
+        ids = [obj.get('track_id') for obj in candidates]
+        identity = (self.phase, self.group_id)
+        unsafe = any(obj.get('conflict') or obj.get('detection_source') == 'local_crop'
+                     or (roi_contour is not None and cv2.pointPolygonTest(
+                         roi_contour, tuple(map(float, obj['center'])), False) < 0)
+                     or (self.track_store is not None
+                         and self.track_store.owner(obj['track_id']) not in (None, identity))
+                     for obj in candidates)
+        # Only an already measured joint quartet can bridge a short detection
+        # gap. Held geometry never adds a measurement or supplies slot state.
+        if (enabled and process_config.PREDICTED_SLOT_QUARTET_REVIEW_ENABLED
+                and not unsafe and review is not None and len(review.get('replace_rows', ())) == 2
+                and 0 < now-review['last_seen'] <= .25
+                and 2 <= len(candidates) <= 4 and None not in ids
+                and len(set(ids)) == len(ids) and set(ids).issubset(review['key'][1])
+                and (len(candidates) < 4 or any(self._occluded(obj, hands) for obj in candidates))):
+            self.initialization['predicted_slot_quartet_review'] = dict(
+                previous_diagnostic or {}, status='collecting', measurement_held=True,
+                last_measured_at=review['last_seen'])
+            return None
+        peers = {i: col for i, col in matches.items() if i != row
+                 and provisional.byte_track_ids[i] == candidates[col].get('track_id')}
+        replace_rows = set(range(4))-set(peers)
+        window, _ = self._provisional_recovery_limits(provisional)
+        expired_real = replace_rows-{row}
+        joint = (len(peers) == 2 and len(expired_real) == 1 and all(
+            provisional.byte_track_ids[i] is not None and provisional.byte_track_ids[i] not in ids
+            and now-self._provisional_missing_since.get(i, now) >= window for i in expired_real))
+        if (not enabled or not process_config.PREDICTED_SLOT_QUARTET_REVIEW_ENABLED
+                or len(candidates) != 4 or None in ids or len(set(ids)) != 4
+                or not (len(peers) == 3 or joint)
+                or unsafe or any(self._occluded(obj, hands) for obj in candidates)):
+            self._predicted_quartet_review = None
+            return None
+        points = np.asarray([obj['center'] for obj in candidates], dtype=float)
+        order = None
+        if slot_layout_error(points) is not None:
+            if self.phase == 'load':
+                order = self._load_reference_order(points)
+            else:
+                reference = next((p for gid, p in self._s4_reference_layouts if gid == 1), None)
+                if reference is not None:
+                    matched = self._match_layout_order(reference, points, minimum_score=.8, minimum_gap=.2)
+                    order = None if matched is None else matched[0]
+                elif self.machine_center is not None:
+                    anchor, _ = self._machine_anchor(points, use_slot_spacing=True)
+                    if anchor is not None:
+                        order = self._numbering_from_s4(points, anchor)
+        if order is None:
+            self._predicted_quartet_review = None
+            self.initialization['predicted_slot_quartet_review'] = dict(status='layout_not_verified')
+            return None
+        spacing = float(np.min(np.linalg.norm(points[:, None]-points[None, :], axis=2)[np.triu_indices(4, 1)]))
+        if self.slot2_below_slot3 and points[order[1], 1]-points[order[2], 1] < -.2*spacing:
+            self._predicted_quartet_review = None
+            return None
+        by_id = {obj['track_id']: obj for obj in candidates}
+        ordered_ids = tuple(sorted(ids))
+        measured = np.asarray([by_id[tid]['center'] for tid in ordered_ids])
+        key = (tuple(sorted(replace_rows)), ordered_ids, tuple(ids[i] for i in order))
+        if review is None or review['key'] != key or not 0 < now-review['last_seen'] <= .25:
+            review = dict(key=key, since=now, frames=0, points=measured.copy(),
+                          replace_rows=tuple(sorted(replace_rows)))
+        elif np.max(np.linalg.norm(measured-review['points'], axis=1)) > spacing*self.initialization_stability_ratio:
+            # Keep the uninterrupted quartet identity age; restart only its
+            # geometric frame count. Formal numbering still checks stopping.
+            review.update(frames=0, points=measured.copy())
+        review.update(last_seen=now, frames=review['frames']+1)
+        self._predicted_quartet_review = review
+        diagnostic = dict(status='collecting', candidate_set_since=review['since'], stable_frames=review['frames'],
+            track_ids_in_slot_order=list(key[2]), required_frames=max(3, self.initialization_frames),
+            required_seconds=self.geometry_initialization_seconds,
+            replacement_slot_indices=sorted(replace_rows), support_track_ids=[ids[peers[i]] for i in sorted(peers)],
+            measurement_held=False)
+        self.initialization['predicted_slot_quartet_review'] = diagnostic
+        if (review['frames'] < diagnostic['required_frames']
+                or now-review['since']+1e-9 < self.geometry_initialization_seconds):
+            return None
+        columns = sorted(set(range(4))-set(peers.values()), key=lambda col: ids[col])
+        replacements = dict(zip(sorted(replace_rows), columns))
+        if any(ids[col] in provisional.byte_track_ids for col in columns):
+            return None
+        # This is one verified group revision. Both invalid hypotheses are
+        # removed before the caller observes or numbers another frame.
+        revised_members = []
+        for index, col in replacements.items():
+            self._replace_provisional_slot(provisional, index, candidates[col], now,
+                reason='reviewed_real_quartet' if not joint else 'reviewed_joint_real_quartet')
+            revised_members.append(dict(self.initialization['provisional_candidate_replacement']))
+        diagnostic.update(status='accepted', accepted_at=now,
+            track_id=ids[replacements[row]], replacement_track_ids=[ids[col] for col in columns],
+            member_replacements=revised_members)
+        self._predicted_quartet_review = None
+        return replacements
+
+    def _reconcile_provisional_candidates(self, provisional, candidates, now, hands, *,
+                                          enabled=True, roi_contour=None):
         """Keep a stable provisional slot alive across a short ByteTrack ID gap.
 
         The old implementation reset the whole provisional group whenever a
@@ -2326,6 +2430,17 @@ class SlotGroupTracker:
                     support_track_ids=[provisional.byte_track_ids[i] for i in peers]))
             self.initialization['predicted_slot_binding_review'] = review
 
+        if len(predicted_rows) == 1 and not any(prediction_candidates.values()):
+            row, = predicted_rows
+            replacements = self._review_predicted_slot_quartet(provisional, candidates, matches, row, now, hands,
+                                                               enabled=enabled, roi_contour=roi_contour)
+            if replacements is not None:
+                matches.update(replacements)
+                predicted_rows.difference_update(replacements)
+        else:
+            self._predicted_quartet_review = None
+            self.initialization.pop('predicted_slot_quartet_review', None)
+
         def prediction_allows(row, col):
             if row not in predicted_rows:
                 return True
@@ -2393,11 +2508,15 @@ class SlotGroupTracker:
         # has elapsed.  Before that, every unrelated ID is isolated for this
         # provisional group and cannot affect geometry or slot state.
         ignored_cols = set()
+        review_rows = (set(self._predicted_quartet_review.get('replace_rows', ()))
+                       if self._predicted_quartet_review is not None else set())
         for col in sorted(unmatched_cols):
             candidate = candidates[col]
             center = np.asarray(candidate["center"], dtype=float)
             replacement = []
             for row in missing_rows:
+                if row in review_rows:
+                    continue
                 if not prediction_allows(row, col):
                     continue
                 if now - missing_since.get(row, now) < window:
@@ -2496,7 +2615,7 @@ class SlotGroupTracker:
             p = self._provisional
             matches, ignored_candidate_cols, provisional_missing_rows, protected, \
                 provisional_recovery_window = self._reconcile_provisional_candidates(
-                    p, candidates, now, hands)
+                    p, candidates, now, hands, enabled=enabled, roi_contour=roi_contour)
             stale = (p.last_geometry_time is not None
                      and now-p.last_geometry_time > self.lost_seconds)
             # A stable three-slot support protects the provisional group while
@@ -2655,6 +2774,9 @@ class SlotGroupTracker:
         if recovery_pending:
             self.initialization.update(reason="waiting_for_provisional_id_recovery",
                                        stable_frames=self._initial_count)
+            return []
+        if self.initialization.get('predicted_slot_quartet_review', {}).get('status') == 'collecting':
+            self.initialization['reason'] = 'reviewing_real_quartet'
             return []
         if (len(self._initial_seen) < required_seen or self._initial_count < self.initialization_frames
                 or self._initial_since is None
@@ -2956,7 +3078,8 @@ class SlotGroupTracker:
                    if not obj['conflict'] and not self._occluded(obj, hands)}
         if len({obj['track_id'] for obj in anchors.values()}) != len(anchors):
             anchors = {}
-        self._formal_load_template.update(anchors, set(range(4))-set(real), now,
+        missing_real_slots = set(range(4))-set(real)-{i-1 for i in self.initialization['inferred_slot_ids']}
+        self._formal_load_template.update(anchors, missing_real_slots, now,
             enabled=(enabled and process_config.FORMAL_LOAD_TEMPLATE_PREDICTION_ENABLED
                      and not self.identity_lost and not self.freeze_completed_load_bindings()), roi=roi)
         sizes = [slot.box_size_wh for slot in self.slots if slot.box_size_wh is not None]

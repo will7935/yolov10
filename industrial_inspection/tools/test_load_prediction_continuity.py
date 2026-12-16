@@ -29,7 +29,8 @@ class LoadPredictionContinuityTests(unittest.TestCase):
         self.assertTrue(t.slots[3].three_point_prediction_origin)
         result=t.update(self.objects((8.,4.)),.1)
         np.testing.assert_allclose(result['slots'][3]['center_xy'],CENTERS[3]+[8,4],atol=.01)
-        self.assertEqual(result['slots'][3]['last_valid_box_source'],'formal_template_prediction')
+        self.assertEqual(result['slots'][3]['last_valid_box_source'],'three_point_geometry')
+        self.assertIsNone(t._formal_template_target(3))
 
     def test_off_template_detection_does_not_replace_contact_geometry(self):
         t=self.make();t._point_tracking_gate=40.
@@ -42,14 +43,15 @@ class LoadPredictionContinuityTests(unittest.TestCase):
         t=self.make();t.update(self.objects(),0.)
         obj=detection(4,'empty',CENTERS+[0.,25.],track_id=90)
         self.assertFalse(t._remember_formal_s4_detection(t.slots[3],3,obj,.1,source='unassigned_detection'))
-        self.assertEqual(t.slots[3].last_valid_box_source,'formal_template_prediction')
+        self.assertEqual(t.slots[3].last_valid_box_source,'three_point_geometry')
 
-    def test_two_supports_refresh_template_without_claiming_fresh_three_point_evidence(self):
+    def test_two_supports_do_not_override_original_inferred_slot_geometry(self):
         t=self.make();t.update(self.objects(),0.)
         t.update(self.objects((20.,0.))[:2],.1)
         self.assertEqual(t._load_s4_geometry['at'],0.)
         self.assertEqual(t._formal_load_template.measured_at,.1)
-        self.assertEqual(t.slots[3].last_valid_box_source,'formal_template_prediction')
+        self.assertIsNone(t._formal_template_target(3))
+        self.assertEqual(t.slots[3].last_valid_box_source,'three_point_geometry')
 
     def test_original_real_slot_is_not_given_prediction_origin(self):
         t=self.make(origin=False);t.update(self.objects(s4=(0,0)),0.)

@@ -104,11 +104,12 @@ REQUIRE_FIRST_UNLOAD_EVENT_FOR_G1 = True
 # 槽位关联、空满状态确认
 MATCH_DISTANCE_RATIO = .46    # 匹配门限=最近两槽间距×此比例；放宽以容纳空/满框中心偏移，必须小于0.5
 PREDICTED_SLOT_BIND_MAX_DISTANCE_PX = 40.0 # 未编号预测槽首次接真实框：距最新预测点的固定原图像素阈值；超时不放宽
+PREDICTED_SLOT_QUARTET_REVIEW_ENABLED = True # 远框不能直接接续；稳定四实框可复核并重建未编号布局
 CONFIRM_SECONDS = 0.0          # 槽位空/满状态不再设置时间门槛，只按MIN_CONFIRM_FRAMES确认
 MIN_CONFIRM_FRAMES = 4
 UNLOAD_INITIAL_FILLED_CONFIRM_FRAMES = 3  # 仅下料首次unknown→filled基线；通用状态及入组支持门槛仍用上项
 LOAD_POSITION_TEMPLATE_REVIEW_ENABLED = True  # 正式上料位置更新前复核可靠布局，连续两帧四实框可纠正串槽
-FORMAL_LOAD_TEMPLATE_PREDICTION_ENABLED = True # 正式编号后，用至少两个已知槽号真实框对齐模板补缺失槽
+FORMAL_LOAD_TEMPLATE_PREDICTION_ENABLED = True # 仅补正式编号时为实槽、后来漏检的槽；原推算槽沿用原预测
 FORMAL_LOAD_TEMPLATE_HOLD_SECONDS = .3 # 少于两个支撑时保留最近可靠预测的时长；超时不新增接触证据
 FORMAL_LOAD_TEMPLATE_MAX_SHIFT_PX = 40.0 # 相对本组正式布局，各槽预测位移上限
 FORMAL_LOAD_TEMPLATE_MAX_ROTATION_DEGREES = 15.0
