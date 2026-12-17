@@ -126,6 +126,8 @@ HAND_OVERLAP_RATIO = .2       # 手遮挡槽框达到此比例，或覆盖中心
 # 缺失槽手部接触补偿：只提供操作证据，由槽位状态机确认事件
 LOAD_HAND_CONTACT_ENABLED = True       # 上料限正式推算槽；下料限几何缺失槽，已有有效接触继续核验
 LOAD_HAND_TRAJECTORY_ENABLED = True    # 经过预测槽并伸向另一空槽时，等待真实满槽核验后回填动作时间
+LOAD_HAND_TRAJECTORY_CENTER_PROTECT_FRAMES = 3 # 连续独立覆盖预测槽中心后，离手轨迹不能否定本次接触
+LOAD_HAND_TRAJECTORY_CENTER_PROTECT_SECONDS = .1 # 仅用于保护操作归属；不改变2帧接触待核验门槛
 # 接触门槛与MIN_CONFIRM_FRAMES的空满视觉确认门槛独立。
 # 有效接触须先通过手框置信度、接触位置及歧义判定；未累计满2帧前中断会清零重计。
 # 连续2帧有效接触后仅进入待确认，手离开后优先用YOLO确认；持续漏检时按已有空满基准推断变化。

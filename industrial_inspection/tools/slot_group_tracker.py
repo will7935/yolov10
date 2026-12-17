@@ -259,6 +259,10 @@ class SlotState:
     load_contact_unknown_since: float | None = None
     load_contact_unknown_count: int = 0
     load_contact_prediction_seen_at: float | None = None
+    load_contact_center_since: float | None = None
+    load_contact_center_last_seen: float | None = None
+    load_contact_center_frames: int = 0
+    load_contact_center_protected: bool = False
     entry_contact_center: np.ndarray | None = None
     entry_contact_filled_frames: int = 0
     entry_contact_saw_filled: bool = False
@@ -3463,8 +3467,6 @@ class SlotGroupTracker:
                     decision_reason='measured_slot_requires_visual_state')
             return False
         if self.phase == 'load' and self.load_trajectory.blocks_inference(slot_index+1):
-            self._clear_load_contact(self.slots[slot_index])
-            self.slots[slot_index].prediction_contact = None
             self.s4_contact_diagnostic = {'contact_detected': False, 'source': None,
                 'decision_reason': 'trajectory_passed_toward_other_slot', 'target_slot_id': slot_index+1}
             return False
@@ -3608,8 +3610,32 @@ class SlotGroupTracker:
     def _record_hand_contact(self, slot, now, contact, enabled, slot_index, *,
                              disabled_reason=None, hold_pending=False, can_infer=True):
         previous_count = slot.load_contact_count
+        trajectory_blocked = self.phase == 'load' and self.load_trajectory.blocks_inference(slot.slot_id)
+        if trajectory_blocked and not slot.load_contact_pending:
+            # An interrupted run below the contact threshold is not an operation.
+            self._clear_load_contact(slot)
+        hold_pending = hold_pending or trajectory_blocked
         if not hold_pending:
             self._advance_hand_contact(slot, now, contact, enabled, slot_index, can_infer=can_infer)
+            if self.phase == 'load' and self.load_trajectory_enabled:
+                diagnostic = self.s4_contact_diagnostic or {}
+                center_contact = (contact and enabled and self.load_hand_contact_enabled
+                    and slot.slot_id in self.initialization['inferred_slot_ids']
+                    and diagnostic.get('decision_reason') == 's4_center_covered')
+                if center_contact:
+                    if (slot.load_contact_center_last_seen is None
+                            or now-slot.load_contact_center_last_seen > .25):
+                        slot.load_contact_center_since = float(now)
+                        slot.load_contact_center_frames = 0
+                    slot.load_contact_center_frames += 1
+                    slot.load_contact_center_last_seen = float(now)
+                    if (slot.load_contact_pending
+                            and slot.load_contact_center_frames >= process_config.LOAD_HAND_TRAJECTORY_CENTER_PROTECT_FRAMES
+                            and now-slot.load_contact_center_since+1e-9 >= process_config.LOAD_HAND_TRAJECTORY_CENTER_PROTECT_SECONDS):
+                        slot.load_contact_center_protected = True
+                else:
+                    slot.load_contact_center_since = slot.load_contact_center_last_seen = None
+                    slot.load_contact_center_frames = 0
         if not self._is_hand_contact_slot(slot_index):
             return
         if (slot.load_contact_pending and self.phase == 'unload'
@@ -3636,6 +3662,8 @@ class SlotGroupTracker:
             status = "disabled"
         elif not enabled and not slot.load_contact_pending:
             status = disabled_reason or "observations_disabled"
+        elif trajectory_blocked:
+            status = 'trajectory_contact_suspended'
         elif hold_pending:
             status = "pending_contact_during_prediction" if slot.temporary_contact_box_xyxy is not None \
                 else "pending_contact_waiting_for_visual"
@@ -3655,6 +3683,8 @@ class SlotGroupTracker:
             contact_duration_seconds=(0. if slot.load_contact_since is None else
                 float(now-slot.load_contact_since)), required_seconds=self.load_hand_contact_seconds,
             evidence_ready=slot.load_contact_pending,
+            center_contact_frames=slot.load_contact_center_frames,
+            center_contact_protected=slot.load_contact_center_protected,
             visual_confirmation_required=slot.load_contact_pending and not slot.load_contact_can_infer)
         self.s4_contact_diagnostic = diagnostic
         if self.s4_region_diagnostic is not None:
@@ -3724,6 +3754,9 @@ class SlotGroupTracker:
         slot.load_contact_unknown_since = None
         slot.load_contact_unknown_count = 0
         slot.load_contact_prediction_seen_at = None
+        slot.load_contact_center_since = slot.load_contact_center_last_seen = None
+        slot.load_contact_center_frames = 0
+        slot.load_contact_center_protected = False
         slot.entry_contact_center = None
         slot.entry_contact_filled_frames = 0
         slot.entry_contact_saw_filled = False
@@ -4222,13 +4255,20 @@ class SlotGroupTracker:
                 box = centered_box(point, (box[2]-box[0], box[3]-box[1]))
             targets[slot.slot_id] = {'center': point, 'box': box,
                 'baseline_at': float(slot.evidence_time if slot.evidence_time is not None else now),
+                'contact_protected': slot.load_contact_pending and slot.load_contact_center_protected,
                 'bound': self.byte_track_ids[i] is not None}
         self.load_trajectory.observe(hands, targets, self.initialization['inferred_slot_ids'], now, enabled)
 
     def _apply_load_trajectory(self, event, now):
         if not self.load_trajectory_enabled or self.phase != 'load':
             return event
-        return self.load_trajectory.confirm(event, now)
+        result = self.load_trajectory.confirm(event, now)
+        if result.get('reason') == 'visual_after_hand_trajectory':
+            origin = self.slots[result['hand_trajectory']['passed_slot_id']-1]
+            if not origin.load_contact_center_protected:
+                self._clear_load_contact(origin)
+                origin.prediction_contact = None
+        return result
 
     def _apply_s4_load_contact_lookback(self, slot, event, now):
         contact = self.s4_load_contact_lookback
@@ -4520,6 +4560,7 @@ class SlotGroupTracker:
             return None, []
         self._update_unverified_unload_prediction(slot, now, enabled and record_load_contact, roi_contour)
         contact = self._hand_contact(slot_index, hands)
+        trajectory_blocked = self.phase == 'load' and self.load_trajectory.blocks_inference(slot.slot_id)
         resumed_box = (slot.temporary_contact_box_xyxy if self.phase == "load" and slot_index != 3
                        and not self._formal_template_contact_mode(slot_index)
                        and not (slot.geometry_inferred or slot.three_point_prediction_origin) else None)
@@ -4527,7 +4568,8 @@ class SlotGroupTracker:
         if resumed_contact:
             contact = False
         point = self._slot_point(slot_index)
-        if self._is_hand_contact_slot(slot_index) and slot.load_contact_pending and point is not None:
+        if (not trajectory_blocked and self._is_hand_contact_slot(slot_index)
+                and slot.load_contact_pending and point is not None):
             # 多槽覆盖不能建立新证据，但已经有待核验操作时，手仍覆盖
             # 此槽就不算离手，避免宽手框被误当成接触结束。
             contact = contact or any(h["xyxy"][0] <= point[0] <= h["xyxy"][2]
@@ -4611,7 +4653,8 @@ class SlotGroupTracker:
                                       "outside_roi" if not inside else
                                       "contact_recording_paused" if not record_load_contact else
                                       "observations_disabled"))
-        if not template_contact and (prediction_contact or resumed_contact or slot.prediction_contact is not None):
+        if (not trajectory_blocked and not template_contact
+                and (prediction_contact or resumed_contact or slot.prediction_contact is not None)):
             hand_present = None
             if contact_enabled and slot.prediction_contact is not None and slot.prediction_contact.pending:
                 visible_box = obj["xyxy"] if has_box and not obj["conflict"] else resumed_box or temporary_contact_box
@@ -4772,7 +4815,7 @@ class SlotGroupTracker:
                                  hand_contact_frames=slot.load_contact_count)
             if pending_contact or event.get("inferred"):
                 self._clear_load_contact(slot)
-        elif (pending_contact and slot.load_contact_can_infer and not contact
+        elif (not trajectory_blocked and pending_contact and slot.load_contact_can_infer and not contact
               and slot.load_contact_released_at is not None
               and not (slot.slot_id == 4 and self.s4_inferred_load is not None)
               and not slot.entry_contact_saw_filled
@@ -4999,6 +5042,8 @@ class SlotGroupTracker:
                 "load_contact_released_at": s.load_contact_released_at,
                 "load_contact_unknown_since": s.load_contact_unknown_since,
                 "load_contact_unknown_count": s.load_contact_unknown_count,
+                "load_contact_center_frames": s.load_contact_center_frames,
+                "load_contact_center_protected": s.load_contact_center_protected,
                 "prediction_contact": None if s.prediction_contact is None else s.prediction_contact.diagnostic(),
                 "missing_since": s.missing_since,
                 "empty_evidence_since": s.empty_evidence_since,

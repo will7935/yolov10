@@ -142,7 +142,7 @@ class TrajectoryReviewTests(unittest.TestCase):
         snapshot = {'phase': 'load', 'group_id': 4, 'slot_numbering_status': 'final',
                     'order_result': 'fail', 'hand_trajectory_review_pending': True,
                     'slots': [{'slot_id': i, 'last_confirmed_state': 'empty'} for i in range(1, 5)]}
-        events = [{'slot_id': i, 'time_upper': i, 'expected_action': True} for i in (1, 2, 3)]
+        events = [{'slot_id': i, 'action': 'load', 'time_upper': i, 'expected_action': True} for i in (1, 2, 3)]
         self.assertEqual(group_operation_alarms(snapshot, events, {}, 1.), [])
         closed = group_operation_alarms(snapshot, events, {}, 2., close_reason='observed_roi_exit')
         self.assertTrue(any(a['type'] == 'group_incomplete_alarm' for a in closed))
@@ -186,6 +186,116 @@ class TrackerIntegrationTests(unittest.TestCase):
         self.assertFalse(tracker.slots[1].load_contact_pending)
         self.assertEqual(tracker.events, [])
         self.assertTrue(tracker.snapshot()['hand_trajectory_review_pending'])
+
+
+class ContactEvidenceLifetimeTests(unittest.TestCase):
+    @staticmethod
+    def tracker(points=POINTS):
+        tracker = SlotGroupTracker(points, phase='load', confirm_seconds=0., minimum_frames=2,
+            load_hand_contact_seconds=0., load_hand_contact_min_frames=2,
+            load_hand_contact_competing_slot_enabled=False, load_trajectory_enabled=True)
+        tracker.initialization['inferred_slot_ids'] = [2]
+        tracker.byte_track_ids = [609, None, 606, 608]
+        tracker._load_verified_empty_slots = {1, 2, 3, 4}
+        for slot in tracker.slots:
+            slot.confirmed = slot.state = 'empty'
+            slot.evidence_time = slot.confirmed_since = slot.confirmed_at = 130.
+            slot.box_size_wh = (100., 60.)
+        tracker.slots[1].geometry_inferred = tracker.slots[1].three_point_prediction_origin = True
+        return tracker
+
+    @staticmethod
+    def observe(tracker, now, hands=()):
+        tracker.last_time = now
+        return tracker._observe_slot(tracker.slots[1], None, list(hands), now, True, None)[0]
+
+    def test_center_contact_survives_short_path_reset_and_departure(self):
+        points = np.array([[469.79, 296.81], [584.77, 336.68], [453.68, 236.33], [561.69, 266.60]])
+        tracker = self.tracker(points)
+        tracker.slots[3].confirmed = tracker.slots[3].state = 'filled'
+        centers = [(235.873956, [519.11, 280.16, 593.07, 346.71]),
+                   (235.927821, [535.52, 276.15, 614.74, 340.70]),
+                   (235.981686, [542.38, 272.39, 616., 354.96])]
+        for now, box in centers:
+            self.assertIsNone(self.observe(tracker, now, [{'confidence': .9, 'xyxy': box}]))
+        slot = tracker.slots[1]
+        self.assertTrue(slot.load_contact_pending)
+        self.assertTrue(slot.load_contact_center_protected)
+        for now, center in [(236.574199, [580.5, 301.77]), (236.628064, [563.17, 323.6]),
+                            (236.681928, [519.55, 293.85]), (236.735793, [495.75, 295.11])]:
+            point = np.asarray(center)
+            tracker._observe_load_trajectory(
+                [{'confidence': .9, 'xyxy': [*(point-35.), *(point+35.)]}], now, True)
+        self.assertFalse(tracker.load_trajectory.blocks_inference(2))
+        self.assertFalse(tracker.load_trajectory.pending)
+        self.assertIsNone(self.observe(tracker, 236.681928))
+        event = self.observe(tracker, 237.220576)
+        self.assertEqual(event['action'], 'load')
+        self.assertEqual(event['time_upper'], 236.681928)
+        self.assertEqual(event['hand_contact_frames'], 3)
+        self.assertFalse(slot.load_contact_center_protected)
+
+    def test_two_center_frames_or_multi_slot_coverage_do_not_protect(self):
+        for boxes in ([SAMPLES[-1][1]]*2, [[400., 200., 650., 380.]]*3):
+            tracker = self.tracker()
+            for index, box in enumerate(boxes):
+                self.observe(tracker, 140.+index*.054, [{'confidence': .9, 'xyxy': box}])
+            self.assertFalse(tracker.slots[1].load_contact_center_protected)
+
+    def suspended_tracker(self):
+        tracker = self.tracker()
+        tracker.load_trajectory = sample_review()
+        slot = tracker.slots[1]
+        slot.load_contact_since = 140.641
+        slot.load_contact_last_seen = 140.695
+        slot.load_contact_count = 2
+        slot.load_contact_pending = slot.load_contact_can_infer = True
+        slot.load_contact_released_at = 140.749
+        return tracker
+
+    def test_trajectory_holds_contact_then_visual_rejection_restores_original_time(self):
+        tracker = self.suspended_tracker()
+        slot = tracker.slots[1]
+        self.assertIsNone(self.observe(tracker, 141.30))
+        self.assertEqual(slot.load_contact_count, 2)
+        self.assertEqual(slot.load_contact_released_at, 140.749)
+        self.assertEqual(slot.confirmed, 'empty')
+        self.assertEqual(tracker.s4_contact_diagnostic['accumulation_status'], 'trajectory_contact_suspended')
+        tracker.load_trajectory.observe_empty(4, 141.31, 2)
+        tracker.load_trajectory.observe_empty(4, 141.36, 2)
+        event = self.observe(tracker, 141.40)
+        self.assertEqual(event['time_upper'], 140.749)
+        self.assertEqual(event['hand_contact_frames'], 2)
+
+    def test_confirmed_alternative_discards_only_weak_suspended_contact(self):
+        tracker = self.suspended_tracker()
+        event = tracker._apply_load_trajectory(visual_event(), 148.83)
+        self.assertEqual(event['slot_id'], 4)
+        self.assertEqual(event['time_upper'], 140.749)
+        self.assertFalse(tracker.slots[1].load_contact_pending)
+
+    def test_interrupted_subthreshold_touch_does_not_join_a_later_gesture(self):
+        tracker = self.suspended_tracker()
+        slot = tracker.slots[1]
+        slot.load_contact_count = 1
+        slot.load_contact_pending = False
+        self.assertIsNone(self.observe(tracker, 141.30))
+        tracker.load_trajectory.observe([], {}, [], 154.)
+        center = POINTS[1]
+        hand = {'confidence': .9, 'xyxy': [*(center-20.), *(center+20.)]}
+        self.assertIsNone(self.observe(tracker, 154., [hand]))
+        self.assertEqual(slot.load_contact_count, 1)
+        self.assertFalse(slot.load_contact_pending)
+        self.assertEqual(slot.load_contact_since, 154.)
+
+    def test_expired_or_reset_contact_is_not_resurrected(self):
+        tracker = self.suspended_tracker()
+        tracker.load_trajectory.observe([], {}, [], 154.)
+        self.assertIsNone(self.observe(tracker, 154.))
+        self.assertFalse(tracker.slots[1].load_contact_pending)
+        tracker.slots[1].load_contact_center_protected = True
+        tracker.reset_group(2)
+        self.assertFalse(tracker.slots[1].load_contact_center_protected)
 
 
 if __name__ == '__main__':

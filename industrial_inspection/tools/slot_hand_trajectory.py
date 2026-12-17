@@ -76,6 +76,14 @@ class LoadHandTrajectory:
             for origin in map(int, inferred_slots):
                 if origin not in targets or any(origin not in p['distances'] for p in samples):
                     continue
+                if targets[origin].get('contact_protected', False):
+                    # A completed contact run outlives this short motion window.
+                    # Departure can start the next operation without erasing it.
+                    for sid, item in list(self.pending.items()):
+                        if item['passed_slot_id'] == origin:
+                            self._cancel(sid, now, 'origin_contact_protected')
+                    self.passed.pop(origin, None)
+                    continue
                 distances = np.array([p['distances'][origin] for p in samples])
                 closest = int(np.argmin(distances))
                 # A visible dwell around the first slot is evidence of its own operation.

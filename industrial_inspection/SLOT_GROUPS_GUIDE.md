@@ -1288,3 +1288,15 @@ summary的`operation_sequence_reference`新增`time_basis`和`status`，记录�
 诊断新增 `replacement_slot_indices`（临时零基索引）、`replacement_track_ids`、`member_replacements`、`support_track_ids`、`measurement_held` 和 `last_measured_at`。每个成员的旧/新ID、位置与证据丢弃数可追溯。开关仍沿用 `PREDICTED_SLOT_QUARTET_REVIEW_ENABLED`，没有另建候选池或视频专用分支。
 
 结果与备份在 `E:/youyan/test_dataset/joint_quartet_recovery_20261216`，详见其 `RESULTS.md`。
+
+## 上料接触证据与离手轨迹的优先级（2026-12-16）
+
+仅对上料正式编号时的推算槽增加操作归属保护。已经通过原有置信度、ROI、其他槽中心覆盖等接触检查，且连续独立覆盖该槽中心至少3帧、持续至少0.1秒时，保护当前待核验接触。参数为 `slot_process_config.py` 中的 `LOAD_HAND_TRAJECTORY_CENTER_PROTECT_FRAMES` 和 `LOAD_HAND_TRAJECTORY_CENTER_PROTECT_SECONDS`。原来的连续2帧接触门槛不变，保护成立也不直接把槽位改成满槽。
+
+保护随本次接触证据保存，不随轨迹模块0.5秒窗口滚动丢失，也不要求手框中心保持静止。后续离手或伸向另一槽，不能再把此次接触当作单纯经过。现有离手、视觉核验、遮挡推断、接触超时及换组清理仍负责完成或取消这次操作；已经完成的操作不会把保护带入下一次接触。
+
+较弱的接触仍接受原轨迹纠正，但从“立即清空”改为“暂停”。暂停期间保留已有接触和离手时间，不新增接触帧、不执行接触状态推断，真实视觉状态仍可正常核验。替代目标被连续空槽结果否定后，解除暂停，尚在原接触有效期内的证据继续原核验并使用原动作时间；超时证据不能复活。替代目标真实满槽确认并正式采用轨迹纠正时，才清理原槽的弱接触。没有放宽候选、几何和状态阈值，没有按视频、BT编号或时间段分支。
+
+槽快照新增 `load_contact_center_frames`、`load_contact_center_protected`，接触诊断新增对应计数、保护标志和 `trajectory_contact_suspended` 暂停状态。验证记录位于 `E:/youyan/test_dataset/video28_g2_analysis_20261216`。
+
+61项相关测试通过。最终原生逐帧验证视频28与视频7：上下料均20/20、五组顺序分别一致、零报警。视频28仅G2S2一条事件改变，动作时间恢复236.681928秒、237.220576秒确认；视频7全部40条事件的动作/确认/发布时间、ID和原因保持一致，原G4轨迹纠错继续生效。额外9项旧G1下料接触取消测试在原HEAD和修改后同样失败，已单独记录，未改该下料逻辑。此次没有跑全量回归。

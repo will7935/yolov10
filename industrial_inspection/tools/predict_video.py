@@ -28,7 +28,7 @@ from industrial_inspection.tools.detection_display import draw_detection_legend,
 # 用户配置：在这里修改，然后在 PyCharm / VS Code 中直接运行此文件。
 # Windows 路径请保留 r 前缀，避免反斜杠被解释为转义字符。
 # =============================================================================
-SOURCE_VIDEO = Path(r"I:\youyan\test_dataset\测试视频28\camera_B_20260925_020003.avi")
+SOURCE_VIDEO = Path(r"I:\youyan\test_dataset\测试视频33\camera_B_20260925_065658.avi")
 # I:\youyan\test_dataset\测试视频28\camera_B_20260925_020003.avi
 # I:\youyan\test_dataset\测试视频29\camera_B_20260925_021503.avi
 # I:\youyan\test_dataset\测试视频30\camera_B_20260925_052618.avi
