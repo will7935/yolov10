@@ -90,6 +90,10 @@ REGRESSION_TEST_VIDEOS = (
      base.DEFAULT_SLOT_ROI_FILE),
     ("测试视频32", REGRESSION_DATASET_ROOT / "测试视频32" / "camera_B_20260925_063912.avi",
      base.DEFAULT_SLOT_ROI_FILE),
+    ("测试视频33", REGRESSION_DATASET_ROOT / "测试视频33" / "camera_B_20260925_065658.avi",
+     base.DEFAULT_SLOT_ROI_FILE),
+    ("测试视频34", REGRESSION_DATASET_ROOT / "测试视频34" / "camera_B_20260925_071545.avi",
+     base.DEFAULT_SLOT_ROI_FILE),
 )
 REGRESSION_OUTPUT_ROOT = OUTPUT_ROOT / "regression_runs"
 REGRESSION_WRITE_VIDEO = False  # 回归默认只保存流程数据；--with-video可显式打开

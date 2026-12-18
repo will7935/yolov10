@@ -19,7 +19,7 @@ from datetime import datetime
 from pathlib import Path
 
 
-DEFAULT_RESULTS_DIR = Path(r"E:\youyan\test_dataset\9-24测试视频5")
+DEFAULT_RESULTS_DIR = Path(r"E:\youyan\test_dataset\9-24测试视频6")
 PHASE_LABELS = {"unload": "下料", "load": "上料"}
 EXPECTATIONS = {"auto": ("unload", "load"), "both": ("unload", "load"),
                 "unload": ("unload",), "load": ("load",), "ignore": ()}

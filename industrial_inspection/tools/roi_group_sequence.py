@@ -230,6 +230,10 @@ class RoiGroupSequence:
         self._pending_load_rebind = None
         self.use_previous_s4_layouts = bool(use_previous_s4_layouts)
         self._unload_layouts = {}
+        self._partial_unload_layouts = {}
+        self._partial_unload_samples = deque(maxlen=3)
+        self._partial_unload_key = None
+        self._partial_unload_last_at = None
         self._unload_orbit_layouts = {}
         self._layout_samples = deque(maxlen=3)
         self._layout_sample_key = None
@@ -456,6 +460,11 @@ class RoiGroupSequence:
                 layout = np.median(samples, axis=0)
                 if valid_slot_geometry(layout):
                     result._load_numbering_reference = layout
+            elif group_id in self._partial_unload_layouts:
+                reference = self._partial_unload_layouts[group_id]
+                result._load_numbering_reference = reference['points'].copy()
+                result.initialization['unload_reference'] = {
+                    k: v for k, v in reference.items() if k != 'points'}
         if result.phase == "load":
             result._load_perspective_numbering = self.load_numbering_calibration
             result._g1_load_numbering_reference = self._g1_load_layout
@@ -469,6 +478,7 @@ class RoiGroupSequence:
 
     def _record_unload_layout(self, result, now, objects=None):
         """Keep a bounded set of stable measured quartets per unloading group."""
+        self._record_partial_unload_layout(result, now, objects)
         tracker = self.tracker
         if (self.state != "active" or result["slot_numbering_status"] != "final"
                 or tracker.phase != "unload" or tracker.last_time != now
@@ -501,6 +511,64 @@ class RoiGroupSequence:
             self._unload_orbit_layouts.setdefault(tracker.group_id, self._layout_samples[1].copy())
             samples = self._unload_layouts.setdefault(tracker.group_id, deque(maxlen=128))
             samples.append(points.copy())
+
+    def _record_partial_unload_layout(self, result, now, objects):
+        """A marked three-anchor reference is only a fallback for loading."""
+        tracker = self.tracker
+        origins = tracker.initialization.get('inferred_slot_ids', [])
+        if (objects is None or self.state != 'active' or tracker.phase != 'unload'
+                or result['slot_numbering_status'] != 'final' or tracker.last_time != now
+                or not self._observations_enabled or tracker.identity_lost
+                or tracker.group_id in self._unload_layouts or len(origins) != 1):
+            self._partial_unload_samples.clear()
+            return
+        missing = origins[0]-1
+        support = [i for i in range(4) if i != missing]
+        ids = [tracker.byte_track_ids[i] for i in support]
+        reference = tracker.initialization.get('numbering_reference_centers_xy')
+        if (reference is None or None in ids or len(set(ids)) != 3
+                or tracker.byte_track_ids[missing] is not None
+                or not tracker.slots[missing].geometry_inferred):
+            self._partial_unload_samples.clear()
+            return
+        real = {obj.get('track_id'): obj for obj in tracker._candidates(objects)
+                if obj.get('track_id') in ids and obj.get('detection_source') != 'local_crop'
+                and not obj['conflict'] and not tracker._occluded(obj, self._hands)}
+        if set(real) != set(ids):
+            self._partial_unload_samples.clear()
+            return
+        observed = np.asarray([real[tid]['center'] for tid in ids])
+        reference = np.asarray(reference, dtype=float)
+        fit = _similarity(reference[support], observed, scale_bounds=(.8, 1.2))
+        if fit is None:
+            self._partial_unload_samples.clear()
+            return
+        matrix, shift = fit
+        points = reference @ matrix+shift
+        residual = np.linalg.norm(points[support]-observed, axis=1)
+        spacing = tracker._spacing()
+        angle = abs(float(np.degrees(np.arctan2(matrix[0, 1], matrix[0, 0]))))
+        if (np.max(residual) > max(2., spacing*.1) or angle > 15.
+                or np.max(np.linalg.norm(points-reference, axis=1)) > 40.
+                or slot_layout_error(points) is None
+                or any(cv2.pointPolygonTest(self.contour, tuple(p), False) < 0 for p in points)):
+            self._partial_unload_samples.clear()
+            return
+        key = (tracker.group_id, tuple(ids), missing)
+        if (key != self._partial_unload_key or self._partial_unload_last_at is None
+                or now-self._partial_unload_last_at > .25 or (self._partial_unload_samples and np.max(
+                np.linalg.norm(points-self._partial_unload_samples[0], axis=1))
+                > spacing*self.entry_stability_ratio)):
+            self._partial_unload_samples.clear()
+        self._partial_unload_key = key
+        self._partial_unload_last_at = float(now)
+        self._partial_unload_samples.append(points.copy())
+        if len(self._partial_unload_samples) == self._partial_unload_samples.maxlen:
+            self._partial_unload_layouts.setdefault(tracker.group_id, dict(
+                points=np.median(self._partial_unload_samples, axis=0),
+                source='validated_three_real_unload', inferred_slot_ids=list(origins),
+                measured_support=3, support_track_ids=ids, recorded_at=float(now),
+                maximum_error_px=float(np.max(residual))))
 
     def _reject_track(self, obj, reason):
         if obj.get('track_id') is not None:

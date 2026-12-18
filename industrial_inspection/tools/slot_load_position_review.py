@@ -102,6 +102,8 @@ class LoadPositionReview:
         tracker.byte_track_ids[:] = new_ids
 
     def review(self, tracker, candidates, matches, hands, now, gate, contour):
+        if tracker.initialization['inferred_slot_ids']:
+            return self._review_inferred_quartet(tracker, candidates, matches, hands, now, gate, contour)
         layout = self._fit_motion(tracker, candidates, matches, hands, gate)
         if layout is not None:
             self.points = layout
@@ -141,3 +143,102 @@ class LoadPositionReview:
         self.suspect = False
         self.diagnostic['status'] = 'rebound'
         return dict(enumerate(proposal))
+
+    def _review_inferred_quartet(self, tracker, candidates, matches, hands, now, gate, contour):
+        """Replace a three-point hypothesis using the same three real identities."""
+        from industrial_inspection.tools.slot_group_tracker import SlotState, slot_layout_error
+        import cv2
+
+        previous,self.pending = self.pending,None
+        self.diagnostic = dict(status='waiting_for_real_quartet', source='inferred_quartet_template_review')
+        calibration = tracker._load_perspective_numbering
+        subsequent = tracker.group_id > 1
+        reference = tracker._g1_load_numbering_reference if subsequent else tracker._load_numbering_reference
+        weak = (tracker._g1_load_reference_inferred_slot_ids if subsequent else
+                tracker.initialization.get('unload_reference', {}).get('inferred_slot_ids', []))
+        old_ids = list(tracker.byte_track_ids)
+        known = set(old_ids)-{None}
+        real = [j for j,obj in enumerate(candidates) if obj.get('track_id') is not None
+                and not obj['conflict'] and obj.get('detection_source') != 'local_crop'
+                and not tracker._occluded(obj,hands)]
+        if (calibration is None or reference is None or weak
+                or len(tracker.initialization['inferred_slot_ids']) != 1
+                or len(real)!=4 or len({candidates[j]['track_id'] for j in real})!=4
+                or not known.issubset({candidates[j]['track_id'] for j in real}) or len(known)<3):
+            return matches
+        identity = (tracker.phase,tracker.group_id)
+        if tracker.track_store is not None and any(
+                tracker.track_store.owner(candidates[j]['track_id']) not in (None,identity) for j in real):
+            return matches
+        points = np.asarray([candidates[j]['center'] for j in real])
+        if slot_layout_error(points) is None or (contour is not None and any(
+                cv2.pointPolygonTest(contour,tuple(point),False)<0 for point in points)):
+            return matches
+        order,info = calibration.match(reference,points,same_load_pose=subsequent,establish_pose=True)
+        self.diagnostic['template_match'] = info
+        if order is None:
+            self.diagnostic['status'] = 'quartet_template_mismatch'
+            return matches
+        ordered = [real[int(j)] for j in order]
+        ids = [candidates[j]['track_id'] for j in ordered]
+        if ids == old_ids:
+            self.diagnostic['status'] = 'real_quartet_consistent'
+            return matches
+        measured = np.asarray([candidates[j]['center'] for j in ordered])
+        count = (previous['count']+1 if previous is not None and previous['ids']==tuple(ids)
+            and 0<now-previous['at']<=.25
+            and np.max(np.linalg.norm(measured-previous['points'],axis=1))<=gate*.25 else 1)
+        self.pending = dict(ids=tuple(ids),at=now,points=measured,count=count)
+        self.diagnostic.update(status='confirming_inferred_quartet',stable_frames=count,
+                               track_ids_in_slot_order=ids)
+        if count<2:
+            return matches
+        old_slots = {tid: tracker.slots[i] for i,tid in enumerate(old_ids) if tid is not None}
+        remap = {i+1: ids.index(tid)+1 for i,tid in enumerate(old_ids) if tid in ids}
+        unchanged = all(old==new for old,new in remap.items())
+        inferred = tracker.initialization['inferred_slot_ids'][0]
+        old_prediction = tracker.slots[inferred-1]
+        new_slots = [old_slots.get(tid) or (old_prediction if unchanged else SlotState(i+1))
+                     for i,tid in enumerate(ids)]
+        discarded = 0
+        events = []
+        for event in tracker.events:
+            tid = event.get('byte_track_id')
+            if tid in ids:
+                event['slot_id'] = ids.index(tid)+1
+            elif event['slot_id'] in remap:
+                event['slot_id'] = remap[event['slot_id']]
+            elif not unchanged:
+                discarded += 1
+                continue
+            events.append(event)
+        tracker.events[:] = events
+        inferred_roles = [i+1 for i,tid in enumerate(ids) if tid not in known]
+        if not inferred_roles:
+            tid = old_ids[inferred-1]
+            inferred_roles = [ids.index(tid)+1]
+        tracker.initialization['inferred_slot_ids'] = inferred_roles
+        tracker.slots = new_slots
+        for i,slot in enumerate(new_slots):
+            slot.slot_id = i+1
+            slot.geometry_inferred = False
+            slot.three_point_prediction_origin = i+1 in inferred_roles
+            if tracker.track_store is not None:
+                record = tracker.track_store.tracks.get(ids[i])
+                if record is not None and record['owner']==identity:
+                    record['slot_id'] = i+1
+                tracker.track_store.bind(ids[i],identity,i+1)
+        tracker.byte_track_ids[:] = ids
+        tracker.points = measured.copy()
+        tracker.reference_points = measured.copy()
+        tracker.canonical_points = measured.copy()
+        tracker.group_transform = np.array([[1.,0.,0.],[0.,1.,0.]])
+        tracker.initialization['numbering_reference_centers_xy'] = measured.tolist()
+        tracker._formal_load_template = None
+        tracker._load_corner_history = tracker._load_s4_geometry = None
+        tracker._predicted_indices.clear()
+        self.points = measured.copy()
+        self.pending = None
+        self.diagnostic.update(status='inferred_quartet_rebound',discarded_prediction_events=discarded,
+                               previous_track_ids=old_ids)
+        return dict(enumerate(ordered))

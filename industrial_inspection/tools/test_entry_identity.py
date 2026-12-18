@@ -387,5 +387,50 @@ class EntryIdentityTests(unittest.TestCase):
                 self.assertGreaterEqual(maximum_visible, 3)  # 不能靠拒绝整组来“通过”。
 
 
+class TiltedG1TemplateNumberingTests(unittest.TestCase):
+    reference = np.array([[420.18,195.49], [390.42,228.78], [525.67,238.19], [524.63,281.19]])
+    points = np.array([[384.14,215.47], [513.36,271.50], [424.84,190.42], [533.10,235.11]])
+    ids = [141, 150, 140, 144]
+
+    def tracker(self, *, reference=True):
+        tracker = SlotGroupTracker(group_id=2, phase='unload', initialization_seconds=.1,
+            initialization_frames=2, minimum_frames=2, confirm_seconds=0.,
+            slot2_below_slot3=True, unload_entry_numbering_seconds=.2, machine_center=(637.,266.))
+        if reference:
+            tracker._s4_reference_layouts = ((1, self.reference.copy()),)
+        tracker.start_incremental_entry(40.)
+        return tracker
+
+    def test_incremental_numbering_accepts_unique_template_despite_s2_above_s3(self):
+        tracker = self.tracker()
+        detections = [dict(obj, track_id=tid) for obj,tid in zip(boxes(self.points), self.ids)]
+        for frame in range(9):
+            result = tracker.update(detections, frame*.05)
+        self.assertEqual(result['slot_numbering_status'], 'final')
+        self.assertEqual(tracker.byte_track_ids, [140,141,144,150])
+        self.assertEqual(result['initialization']['machine_center_numbering']['status'], 'matched_g1_stable_layout')
+        spacing = min(np.linalg.norm(a-b) for i,a in enumerate(tracker.points) for b in tracker.points[i+1:])
+        self.assertLess(tracker.points[1,1]-tracker.points[2,1], -.2*spacing)
+
+    def test_without_template_the_machine_fallback_keeps_its_original_numbering(self):
+        tracker = self.tracker(reference=False)
+        detections = [dict(obj, track_id=tid) for obj,tid in zip(boxes(self.points), self.ids)]
+        for frame in range(9):
+            result = tracker.update(detections, frame*.05)
+        self.assertEqual(result['slot_numbering_status'], 'final')
+        self.assertEqual(tracker.byte_track_ids, self.ids)
+        self.assertEqual(result['initialization']['machine_center_numbering']['status'], 'confirmed')
+
+    def test_contact_conflict_still_prevents_template_override(self):
+        tracker = self.tracker()
+        tracker.slots[0].load_contact_pending = True
+        for now in (.1,.15,.2):
+            tracker._machine_center_votes.append((now, frozenset(self.ids), 144, 14.74))
+        order = tracker._final_numbering_order(self.points, self.ids, np.arange(4), .2,
+            inferred=False, slots=tracker.slots, events=[])
+        np.testing.assert_array_equal(order, np.arange(4))
+        self.assertEqual(tracker.initialization['machine_center_numbering']['status'], 'contact_evidence_fallback')
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -263,6 +263,7 @@ class SlotState:
     load_contact_center_last_seen: float | None = None
     load_contact_center_frames: int = 0
     load_contact_center_protected: bool = False
+    contact_geometry_review: dict | None = None
     entry_contact_center: np.ndarray | None = None
     entry_contact_filled_frames: int = 0
     entry_contact_saw_filled: bool = False
@@ -844,7 +845,8 @@ class SlotGroupTracker:
             subsequent = self.group_id != 1
             reference = (self._g1_load_numbering_reference if subsequent else self._load_numbering_reference)
             order, diagnostic = self._load_perspective_numbering.match(reference, points,
-                inferred_indices=inferred_indices, same_load_pose=subsequent)
+                inferred_indices=inferred_indices, same_load_pose=subsequent,
+                establish_pose=(subsequent and self.points is None and not inferred_indices))
             if not subsequent and diagnostic.get('measured_support') == 3:
                 diagnostic['maximum_error_ratio'] = G1_LOAD_THREE_POINT_MAX_ERROR_RATIO
                 if order is not None and diagnostic['error_ratio'] > G1_LOAD_THREE_POINT_MAX_ERROR_RATIO:
@@ -929,7 +931,9 @@ class SlotGroupTracker:
                     self._load_corner_history = None
             point, diagnostic = self._load_perspective_numbering.missing_load_point(
                 reference, three_points, roi_contour, same_load_pose=subsequent,
-                preferred_slot_ids=preferred)
+                preferred_slot_ids=preferred,
+                reference_is_reliable=(not self._g1_load_reference_inferred_slot_ids if subsequent
+                    else not self.initialization.get('unload_reference', {}).get('inferred_slot_ids')))
             if (point is not None and usable_ids and self.last_time is not None
                     and diagnostic.get("selection") != "previous_verified_roles"):
                 self._load_corner_history = {"at": float(self.last_time),
@@ -1134,17 +1138,16 @@ class SlotGroupTracker:
         matched = self._match_layout_order(reference, points, minimum_score=.8, minimum_gap=.2)
         if matched is not None:
             proposed, score = matched
-            spacing = np.min(np.linalg.norm(points[:, None]-points[None, :], axis=2)
-                             [np.triu_indices(4, 1)])
-            if not self.slot2_below_slot3 or points[proposed[1], 1]-points[proposed[2], 1] >= -.2*spacing:
-                s4 = int(proposed[3])
-                if not self._numbering_conflicts_with_s4_contact(s4, slots, events):
-                    self.initialization["machine_center_numbering"] = {
-                        "status": "matched_g1_stable_layout", "reference_group_id": 1,
-                        "s4_byte_track_id": track_ids[s4], "layout_score": score,
-                        "machine_s4_byte_track_id": diagnostic.get("s4_byte_track_id"),
-                    }
-                    return proposed
+            # A uniquely matched G1 layout defines identities even when image
+            # tilt puts its S2 above S3. Keep contact conflicts as a veto.
+            s4 = int(proposed[3])
+            if not self._numbering_conflicts_with_s4_contact(s4, slots, events):
+                self.initialization["machine_center_numbering"] = {
+                    "status": "matched_g1_stable_layout", "reference_group_id": 1,
+                    "s4_byte_track_id": track_ids[s4], "layout_score": score,
+                    "machine_s4_byte_track_id": diagnostic.get("s4_byte_track_id"),
+                }
+                return proposed
         if diagnostic.get("status") in ("confirmed", "contact_evidence_fallback") or self.machine_center is None:
             return order
         self.initialization["machine_center_numbering"] = {
@@ -1194,6 +1197,13 @@ class SlotGroupTracker:
         if self.phase != "load" or self.points is None or not self.load_hand_contact_enabled:
             return ()
         return tuple(slot_id-1 for slot_id in self.initialization["inferred_slot_ids"])
+
+    def _single_inferred_load_slot(self):
+        """The sole predicted role of a formally numbered three-point group."""
+        inferred = self.initialization['inferred_slot_ids']
+        if self.phase == 'load' and self.points is not None and self._region_formal_numbering and len(inferred) == 1:
+            return inferred[0]-1
+        return None
 
     def _orbit_contact_enabled(self):
         contact = self.two_point_hand_contact
@@ -1665,8 +1675,12 @@ class SlotGroupTracker:
         # 三个可靠点即可判断进入运动是否已停止；新增第四点后重新计时。
         if enabled and not overflow and len(self._entry_points) >= 3 and len(reliable) >= 3:
             geometry = np.asarray(self._entry_points)
-            spacing = np.min(np.linalg.norm(geometry[:, None]-geometry[None, :], axis=2)
-                [np.triu_indices(len(geometry), 1)])
+            # A projected corner supplies position, not evidence of stability.
+            # Keep the three measured slots' tolerance independent of its location.
+            measured_geometry = (geometry[reliable] if self.phase == 'load'
+                                 and self._entry_inferred_indices else geometry)
+            spacing = np.min(np.linalg.norm(measured_geometry[:, None]-measured_geometry[None, :], axis=2)
+                [np.triu_indices(len(measured_geometry), 1)])
             if (self._initial_points is not None and (len(self._initial_points) != len(geometry)
                     or any(np.linalg.norm(geometry[i]-self._initial_points[i]) >
                            spacing*self.initialization_stability_ratio for i in reliable))):
@@ -1785,8 +1799,11 @@ class SlotGroupTracker:
                     return {**self.snapshot(), "new_events": []}
             elif self.machine_center is not None:
                 self.initialization["machine_center_numbering"] = {"status": "current_pose_not_stable"}
+            g1_layout_matched = (self.phase == 'unload' and self.initialization.get(
+                'machine_center_numbering', {}).get('status') == 'matched_g1_stable_layout')
             if self.slot2_below_slot3 and (not valid_slot_geometry(numbering_points)
-                    or (reference_order is None and pose[order[1], 1]-pose[order[2], 1] < -spacing*.2)):
+                    or (reference_order is None and not g1_layout_matched
+                        and pose[order[1], 1]-pose[order[2], 1] < -spacing*.2)):
                 self.initialization.update(reason="waiting_for_numbering_pose")
                 return {**self.snapshot(), "new_events": []}
             mapping = {int(old)+1: new+1 for new, old in enumerate(order)}
@@ -3085,6 +3102,7 @@ class SlotGroupTracker:
         missing_real_slots = set(range(4))-set(real)-{i-1 for i in self.initialization['inferred_slot_ids']}
         self._formal_load_template.update(anchors, missing_real_slots, now,
             enabled=(enabled and process_config.FORMAL_LOAD_TEMPLATE_PREDICTION_ENABLED
+                     and self._single_inferred_load_slot() is None
                      and not self.identity_lost and not self.freeze_completed_load_bindings()), roi=roi)
         sizes = [slot.box_size_wh for slot in self.slots if slot.box_size_wh is not None]
         for index, center in self._formal_load_template.targets.items():
@@ -3120,27 +3138,57 @@ class SlotGroupTracker:
                 sizes.append(size)
         return centered_box(point, np.median(sizes, axis=0)) if sizes else None
 
+    def _refresh_inferred_load_position(self, candidates, matches, geometry_matches, hands, now, roi_contour):
+        """Refresh the original inferred corner, using its already confirmed role."""
+        inferred = self.initialization['inferred_slot_ids']
+        if (not self._region_formal_numbering or self.identity_lost
+                or self.freeze_completed_load_bindings() or len(inferred) != 1):
+            return
+        index = inferred[0]-1
+        if not self.slots[index].geometry_inferred or index in matches:
+            return
+        support = [i for i, col in geometry_matches.items() if i != index
+                   and not candidates[col]['conflict']
+                   and not self._occluded(candidates[col], hands)
+                   and self.byte_track_ids[i] is not None
+                   and candidates[col].get('track_id') == self.byte_track_ids[i]]
+        center = None
+        subsequent = self.group_id > 1
+        reference = self._g1_load_numbering_reference if subsequent else self._load_numbering_reference
+        weak = (self._g1_load_reference_inferred_slot_ids if subsequent
+                else self.initialization.get('unload_reference', {}).get('inferred_slot_ids'))
+        if (len(support) == 3 and len({self.byte_track_ids[i] for i in support}) == 3
+                and reference is not None and not weak and self._load_perspective_numbering is not None):
+            observed = np.asarray([candidates[geometry_matches[i]]['center'] for i in support])
+            center, _ = self._load_perspective_numbering._project_missing_template_point(
+                reference, observed, roi_contour, same_load_pose=subsequent,
+                known_slot_ids=[i+1 for i in support])
+        if (center is None and self.transform_valid_this_frame
+                and set(self.transform_support_slot_ids) == set(range(1, 5))-{index+1}
+                and self.canonical_points is not None):
+            center = self.group_transform[:, :2] @ self.canonical_points[index] + self.group_transform[:, 2]
+        if center is None:
+            return
+        layout = self.points.copy()
+        layout[index] = center
+        if (np.isfinite(layout).all() and valid_slot_geometry(layout)
+                and (roi_contour is None or cv2.pointPolygonTest(
+                    roi_contour, tuple(center), False) >= 0)):
+            self.points[index] = self.reference_points[index] = center
+            self._predicted_indices.add(index)
+            if index == 3:
+                if self._load_s4_geometry is not None:
+                    self._load_s4_geometry.update(center=center, at=float(now))
+                self._seed_formal_s4_detection_cache(now)
+
     def _update_load_contact_boxes(self, candidates, matches, geometry_matches, hands, now, enabled, roi_contour):
         self._missing_load_contact_index = None
         if self.phase != "load":
             return
-        if (enabled and self._region_formal_numbering and not self.identity_lost
-                and 4 in self.initialization['inferred_slot_ids']
-                and self.slots[3].geometry_inferred and 3 not in matches
-                and self.transform_valid_this_frame
-                and set(self.transform_support_slot_ids) == {1, 2, 3}
-                and self.canonical_points is not None):
-            # Project the fixed formal pose, rather than repeatedly moving an
-            # already projected point. Display and contact share this position.
-            center = self.group_transform[:, :2] @ self.canonical_points[3] + self.group_transform[:, 2]
-            layout = self.points.copy()
-            layout[3] = center
-            if (np.isfinite(layout).all() and valid_slot_geometry(layout)
-                    and (roi_contour is None or cv2.pointPolygonTest(
-                        roi_contour, tuple(center), False) >= 0)):
-                self.points[3] = self.reference_points[3] = center
-                self._predicted_indices.add(3)
-                self._seed_formal_s4_detection_cache(now)
+        if enabled:
+            self._refresh_inferred_load_position(
+                candidates, matches, geometry_matches, hands, now, roi_contour)
+        single_prediction = self._single_inferred_load_slot()
         inverse = cv2.invertAffineTransform(self.group_transform) if enabled else None
         for i, slot in enumerate(self.slots[:3]):
             slot.temporary_contact_box_xyxy = slot.temporary_contact_box_reason = None
@@ -3153,6 +3201,8 @@ class SlotGroupTracker:
                         and self._remember_slot_contact_box(slot, obj, now):
                     center = inverse[:, :2] @ obj["center"] + inverse[:, 2]
                     slot.last_valid_box_group_center_xy = tuple(center)
+                continue
+            if single_prediction is not None and i != single_prediction:
                 continue
             if slot.geometry_inferred:
                 box = self._inferred_load_contact_box(i, candidates, geometry_matches, hands, roi_contour)
@@ -3236,13 +3286,21 @@ class SlotGroupTracker:
         return box, center
 
     def _invalidate_slot_prediction(self, slot, reason):
+        retain_contact = (reason == 'geometry_unavailable' and self.phase == 'unload'
+            and self._region_formal_numbering and slot.load_contact_pending
+            and slot.confirmed == 'filled' and not self.identity_lost
+            and (slot.last_valid_center_xy is not None or slot.contact_geometry_review is not None))
+        if retain_contact and slot.contact_geometry_review is None and slot.last_valid_center_xy is not None:
+            slot.contact_geometry_review = dict(center_xy=list(slot.last_valid_center_xy),
+                since=float(self.last_time), expires_at=float(self.last_time+self.lost_seconds))
         slot.temporary_contact_box_xyxy = None
         slot.temporary_contact_box_reason = reason
         slot.last_valid_box_xyxy = slot.last_valid_center_xy = None
         slot.last_valid_box_at = slot.last_valid_box_source = None
         slot.last_valid_box_group_center_xy = None
-        slot.prediction_contact = None
-        if slot.load_contact_prediction_seen_at is not None:
+        if not retain_contact:
+            slot.prediction_contact = None
+        if not retain_contact and slot.load_contact_prediction_seen_at is not None:
             self._clear_load_contact(slot)
 
     def _load_s4_position_valid(self, center, now):
@@ -3336,6 +3394,10 @@ class SlotGroupTracker:
 
     def _temporary_s4_contact_box(self, slot, slot_index, now):
         """Keep the last reliable S4 box usable while the same geometry is valid."""
+        single_prediction = self._single_inferred_load_slot()
+        if single_prediction is not None and slot_index != single_prediction:
+            slot.temporary_contact_box_xyxy = None
+            return None
         if self._formal_template_target(slot_index) is not None:
             return slot.temporary_contact_box_xyxy
         if not self._region_formal_numbering or self.points is None or slot_index != 3:
@@ -3757,6 +3819,7 @@ class SlotGroupTracker:
         slot.load_contact_center_since = slot.load_contact_center_last_seen = None
         slot.load_contact_center_frames = 0
         slot.load_contact_center_protected = False
+        slot.contact_geometry_review = None
         slot.entry_contact_center = None
         slot.entry_contact_filled_frames = 0
         slot.entry_contact_saw_filled = False
@@ -4011,7 +4074,6 @@ class SlotGroupTracker:
             candidates.extend(self._candidates(fallback_objects))
         if (self.load_position_template_review_enabled and self.phase == 'load'
                 and self._region_formal_numbering and not self.identity_lost
-                and not self.initialization['inferred_slot_ids']
                 and not self.freeze_completed_load_bindings()
                 and observations_enabled and translation_direction is None):
             if self._load_position_review is None:
@@ -4149,7 +4211,8 @@ class SlotGroupTracker:
             self._invalidate_slot_prediction(self.slots[3],
                 "identity_lost" if self.identity_lost else "rotation_or_transition")
         if contact is not None:
-            contact.prepare(self, candidate_objects, now, observations_enabled)
+            contact.prepare(self, candidate_objects, now,
+                            observations_enabled and self._single_inferred_load_slot() is None)
             prediction = contact.prediction
             if (self._load_perspective_numbering is not None
                     and len(self.initialization["inferred_slot_ids"]) == 2 and prediction is not None
@@ -4299,6 +4362,15 @@ class SlotGroupTracker:
         events = history if current is None else [*history, current]
         initialized_at = self.initialization.get('initialized_at')
         for event in events:
+            if (seconds and self.phase == 'unload' and self.group_id > 1
+                    and (self.points is None or not self._region_formal_numbering
+                         or initialized_at is not None and event['confirmed_at'] < initialized_at)
+                    and event['action'] == 'unload' and not event.get('inferred')
+                    and event.get('reason') != 'detected_after_hand_contact'
+                    and not event.get('prediction_contact')
+                    and event.get('hand_contact_since') is None):
+                event['premapping_unload_review'] = True
+                event['entry_motion_review_seconds'] = max(seconds, ENTRY_MOTION_REVERSAL_REVIEW_SECONDS)
             if not event.get('inferred') and self.track_store is not None:
                 motion = self.track_store.motion_evidence(event.get('byte_track_id'), event['confirmed_at'])
                 if motion:
@@ -4334,7 +4406,7 @@ class SlotGroupTracker:
                 if (visual and event["confirmed_at"] > pending["confirmed_at"]
                         and observed_since <= pending["confirmed_at"]+window+1e-9
                         and (observed_since <= pending["confirmed_at"]+seconds+1e-9
-                             or event.get('motion_support_track_ids')
+                             or (event.get('motion_support_track_ids') or pending.get('premapping_unload_review'))
                              and event.get('reason') != 'detected_after_hand_contact'
                              and event.get('hand_contact_since') is None)
                         and event["from"] == pending["to"] and event["to"] == pending["from"]
@@ -4548,6 +4620,22 @@ class SlotGroupTracker:
             self._seed_formal_s4_detection_cache(now)
         temporary_contact_box = (None if has_box else
                                  self._temporary_s4_contact_box(slot, slot_index, now))
+        geometry_waiting = False
+        geometry_review = slot.contact_geometry_review
+        if geometry_review is not None:
+            reliable_box = (obj['xyxy'] if has_box and not obj['conflict']
+                and not self._occluded(obj, hands) else temporary_contact_box)
+            if self.identity_lost or not enabled or now > geometry_review['expires_at']:
+                self._clear_load_contact(slot)
+                slot.prediction_contact = None
+            elif reliable_box is None:
+                geometry_waiting = True
+            elif np.linalg.norm(np.asarray(reliable_box).reshape(2, 2).mean(0)
+                    -geometry_review['center_xy']) > PREDICTED_SLOT_BIND_MAX_DISTANCE_PX:
+                self._clear_load_contact(slot)
+                slot.prediction_contact = None
+            else:
+                slot.contact_geometry_review = None
         if load_locked:
             # Preserve raw observations and geometry for diagnostics and group tracking.
             slot.observation, slot.confidence, _ = self._slot_observation(obj, hands, enabled, roi_contour)
@@ -4560,6 +4648,8 @@ class SlotGroupTracker:
             return None, []
         self._update_unverified_unload_prediction(slot, now, enabled and record_load_contact, roi_contour)
         contact = self._hand_contact(slot_index, hands)
+        if geometry_waiting:
+            contact = False
         trajectory_blocked = self.phase == 'load' and self.load_trajectory.blocks_inference(slot.slot_id)
         resumed_box = (slot.temporary_contact_box_xyxy if self.phase == "load" and slot_index != 3
                        and not self._formal_template_contact_mode(slot_index)
@@ -4568,7 +4658,7 @@ class SlotGroupTracker:
         if resumed_contact:
             contact = False
         point = self._slot_point(slot_index)
-        if (not trajectory_blocked and self._is_hand_contact_slot(slot_index)
+        if (not geometry_waiting and not trajectory_blocked and self._is_hand_contact_slot(slot_index)
                 and slot.load_contact_pending and point is not None):
             # 多槽覆盖不能建立新证据，但已经有待核验操作时，手仍覆盖
             # 此槽就不算离手，避免宽手框被误当成接触结束。
@@ -4646,7 +4736,7 @@ class SlotGroupTracker:
             self._record_prediction_contact(slot, now, contact_enabled and contact, present)
         else:
             self._record_hand_contact(slot, now, contact, contact_enabled, slot_index,
-                                  hold_pending=slot.load_contact_prediction_seen_at is not None,
+                                  hold_pending=geometry_waiting or slot.load_contact_prediction_seen_at is not None,
                                   can_infer=can_infer_contact,
                                   disabled_reason=(
                                       "identity_lost" if self.identity_lost else
@@ -4815,7 +4905,7 @@ class SlotGroupTracker:
                                  hand_contact_frames=slot.load_contact_count)
             if pending_contact or event.get("inferred"):
                 self._clear_load_contact(slot)
-        elif (not trajectory_blocked and pending_contact and slot.load_contact_can_infer and not contact
+        elif (not geometry_waiting and not trajectory_blocked and pending_contact and slot.load_contact_can_infer and not contact
               and slot.load_contact_released_at is not None
               and not (slot.slot_id == 4 and self.s4_inferred_load is not None)
               and not slot.entry_contact_saw_filled
@@ -4956,6 +5046,7 @@ class SlotGroupTracker:
         sizes = [slot.box_size_wh for slot in self.slots if slot.box_size_wh is not None]
         typical_size = None if not sizes else np.median(sizes, axis=0)
         track_ids = (self.byte_track_ids if self.points is not None else self._entry_track_ids)
+        single_prediction = self._single_inferred_load_slot()
         for i,s in enumerate(self.slots):
             point = (self.points[i] if self.points is not None else
                 self._entry_points[i] if self._entry_points is not None and i < len(self._entry_points) else None)
@@ -4994,6 +5085,10 @@ class SlotGroupTracker:
                 tracking_box = [round(float(v), 2) for v in s.unverified_prediction_box_xyxy]
                 point = np.asarray(s.unverified_prediction_box_xyxy).reshape(2, 2).mean(axis=0)
                 is_prediction = True
+            if single_prediction is not None and i != single_prediction and is_prediction:
+                point = None if not s.geometry_observed else self.points[i]
+                tracking_box = None if not s.geometry_observed else tracking_box
+                is_prediction = False
             formal_slot_id = s.slot_id if self.points is not None else None
             pending = s.pending_visual_event
             slots.append({"group_id": self.group_id, "slot_id": formal_slot_id,
@@ -5044,6 +5139,7 @@ class SlotGroupTracker:
                 "load_contact_unknown_count": s.load_contact_unknown_count,
                 "load_contact_center_frames": s.load_contact_center_frames,
                 "load_contact_center_protected": s.load_contact_center_protected,
+                "contact_geometry_review": s.contact_geometry_review,
                 "prediction_contact": None if s.prediction_contact is None else s.prediction_contact.diagnostic(),
                 "missing_since": s.missing_since,
                 "empty_evidence_since": s.empty_evidence_since,
@@ -5078,7 +5174,9 @@ class SlotGroupTracker:
                 "s4_contact_lock": self._entry_s4_lock_snapshot(),
                 "three_point_preview": self.three_point_preview if self.points is None else None,
                 "two_point_hand_contacts": (self.two_point_hand_contact.diagnostics
-                                            if self.two_point_hand_contact is not None else []),
+                                            if self.two_point_hand_contact is not None
+                                            and single_prediction is None
+                                            and self.three_point_preview is None else []),
                 "s4_region_diagnostic": self.s4_region_diagnostic,
                 "s4_region_expected": self._s4_region_expected(),
                 "confirmed_event_sequence": [e["slot_id"] for e in sort_events_by_time_upper(self.events)

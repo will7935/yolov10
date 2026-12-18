@@ -28,13 +28,19 @@ from industrial_inspection.tools.detection_display import draw_detection_legend,
 # 用户配置：在这里修改，然后在 PyCharm / VS Code 中直接运行此文件。
 # Windows 路径请保留 r 前缀，避免反斜杠被解释为转义字符。
 # =============================================================================
-SOURCE_VIDEO = Path(r"I:\youyan\test_dataset\测试视频33\camera_B_20260925_065658.avi")
+SOURCE_VIDEO = Path(r"I:\youyan\test_dataset\测试视频36\camera_B_20260925_091121.avi")
 # I:\youyan\test_dataset\测试视频28\camera_B_20260925_020003.avi
 # I:\youyan\test_dataset\测试视频29\camera_B_20260925_021503.avi
 # I:\youyan\test_dataset\测试视频30\camera_B_20260925_052618.avi
 # I:\youyan\test_dataset\测试视频31\camera_B_20260925_062054.avi
 # I:\youyan\test_dataset\测试视频32\camera_B_20260925_063912.avi
 # I:\youyan\test_dataset\测试视频33\camera_B_20260925_065658.avi
+# I:\youyan\test_dataset\测试视频34\camera_B_20260925_071545.avi
+# I:\youyan\test_dataset\测试视频35\camera_B_20260925_085339.avi
+# I:\youyan\test_dataset\测试视频36\camera_B_20260925_091121.avi
+# I:\youyan\test_dataset\测试视频37\camera_B_20260925_092636.avi
+# I:\youyan\test_dataset\测试视频38\camera_B_20260925_094225.avi
+# I:\youyan\test_dataset\测试视频39\camera_B_20260925_101324.avi
 # I:\youyan\test_dataset\四框复用混组\camera_B_20260923_103848.avi
 # I:\youyan\test_dataset\9-24\测试视频20\camera_B_20260924_135209.avi
 # I:\youyan\test_dataset\9-24\测试视频16\camera_B_20260924_101647.avi
