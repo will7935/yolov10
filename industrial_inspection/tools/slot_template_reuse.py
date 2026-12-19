@@ -54,7 +54,7 @@ def match_excluded_triplet(support, excluded, reference, numbering, contour, *, 
                 continue
             layout = (fit_reference-source_mean) @ (scale*rotation)+target_mean
             angle = float(np.degrees(np.arctan2(rotation[0, 1], rotation[0, 0])))
-            if abs(angle) > limits.angle_tolerance_degrees:
+            if not limits.allows_rotation(angle):
                 continue
             allowed, bounds = limits.review(fit_reference, layout, scale)
             if not allowed:

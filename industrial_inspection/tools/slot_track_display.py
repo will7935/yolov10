@@ -12,7 +12,7 @@ def quarantined_display_ids(snapshot):
     ids.update(snapshot.get('outside_mapping_quarantine_track_ids', ()))
     ids.update(track['byte_track_id'] for track in snapshot.get('track_states', [])
                if track.get('byte_track_id') is not None and track.get('mapping_reason') in (
-                   'transition_roi_quarantine', 'outside_mapping_quarantine'))
+                   'transition_roi_quarantine', 'outside_mapping_quarantine', 'superseded_slot_track'))
     return ids
 
 

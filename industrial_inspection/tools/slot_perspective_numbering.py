@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import itertools
 from pathlib import Path
 
 import cv2
@@ -177,17 +176,17 @@ class SlotPerspectiveNumbering:
             return "confirming_rotation_mode"
         return None
 
-    def match(self, reference, current, *, inferred_indices=(), same_load_pose=False, establish_pose=False):
+    def match(self, reference, current, *, inferred_indices=(), same_load_pose=False):
         expected, tolerance, maximum_error = self._rotation_parameters(same_load_pose)
         if not same_load_pose and (waiting := self._rotation_wait_reason()):
             return None, {"status": waiting, "rotation_mode": dict(self.rotation_mode_diagnostic)}
         order, info = self._match(reference, current, inferred_indices=inferred_indices,
             same_load_pose=same_load_pose, expected=expected,
-            angle_tolerance=tolerance, maximum_error=maximum_error, establish_pose=establish_pose)
+            angle_tolerance=tolerance, maximum_error=maximum_error)
         return order, dict(info, rotation_mode=dict(self.rotation_mode_diagnostic))
 
     def _match(self, reference, current, *, expected, angle_tolerance, maximum_error,
-               inferred_indices=(), same_load_pose=False, establish_pose=False):
+               inferred_indices=(), same_load_pose=False):
         diagnostic = {"status": "waiting_for_reference", "expected_clockwise_degrees": expected,
                       "reference": "g1_load" if same_load_pose else "same_group_unload"}
         if reference is None:
@@ -225,19 +224,15 @@ class SlotPerspectiveNumbering:
             fitted = ((reference-reference[measured].mean(0)) @ rotation*scale
                       + current[order[measured]].mean(0))
             allowed, bounds = limits.review(reference, fitted, scale)
-            if establish_pose and not inferred:
-                # A stable real quartet anchors a new group's position. Later
-                # movement gates stay relative to that group, not G1's center.
-                global_bounds = bounds
-                allowed, bounds = limits.review(reference+fitted.mean(0)-reference.mean(0), fitted, scale)
-                bounds.update(pose_anchor='current_real_quartet',
-                    global_center_shift_ratio=global_bounds['center_shift_ratio'])
             alternatives.append((angle_error, order, dict(diagnostic,
                 **bounds, transform_allowed=allowed,
                 clockwise_degrees=angle, angle_error_degrees=angle_error, scale=scale,
                 error_ratio=error_ratio, measured_support=len(measured))))
         angle_error, order, diagnostic = min(alternatives, key=lambda item: item[0])
-        if angle_error > angle_tolerance:
+        signed_error = (diagnostic["clockwise_degrees"]-expected+180) % 360-180
+        rotation_allowed = (limits.allows_rotation(signed_error) if same_load_pose
+                            else angle_error <= angle_tolerance)
+        if not rotation_allowed:
             return None, dict(diagnostic, status="rotation_mismatch")
         if not diagnostic["transform_allowed"]:
             return None, diagnostic
@@ -276,85 +271,7 @@ class SlotPerspectiveNumbering:
         return homogeneous[:, :2]/homogeneous[:, 2:]*self.image_size/self.calibration_size, info
 
     def missing_load_point(self, reference, observed, roi, *, same_load_pose=True,
-                           preferred_slot_ids=None, reference_is_reliable=True):
-        if reference is not None and reference_is_reliable:
-            return self._project_missing_template_point(reference, observed, roi,
-                same_load_pose=same_load_pose, preferred_slot_ids=preferred_slot_ids)
-        return self._parallelogram_load_point(reference, observed, roi,
-            same_load_pose=same_load_pose, preferred_slot_ids=preferred_slot_ids)
-
-    def _project_missing_template_point(self, reference, observed, roi, *, same_load_pose,
-                                        preferred_slot_ids=None, known_slot_ids=None):
-        """Fit only measured anchors, then project the template's missing role."""
-        from industrial_inspection.tools.slot_group_tracker import valid_slot_geometry
-
-        expected, tolerance, maximum_error = self._rotation_parameters(same_load_pose)
-        info = dict(reference='g1_load' if same_load_pose else 'same_group_unload',
-            expected_clockwise_degrees=expected, measured_support=3, prediction_source='template_projection')
-        if not same_load_pose and (waiting := self._rotation_wait_reason()):
-            return None, dict(info, status=waiting)
-        try:
-            source, measured = self.project(reference), self.project(observed)
-        except (ValueError, TypeError):
-            return None, dict(info, status='invalid_projection')
-        if source.shape != (4, 2) or measured.shape != (3, 2):
-            return None, dict(info, status='invalid_geometry')
-        spacing = float(np.min(np.linalg.norm(source[:, None]-source[None, :], axis=2)[np.triu_indices(4,1)]))
-        if spacing < 1e-6 or abs(np.cross(measured[1]-measured[0], measured[2]-measured[0])) < 1e-6:
-            return None, dict(info, status='invalid_geometry')
-        limits = self.same_phase_limits if same_load_pose else self.cross_phase_limits
-        alternatives = []
-        assignments = (itertools.permutations(range(4), 3) if known_slot_ids is None
-                       else [tuple(slot_id-1 for slot_id in known_slot_ids)])
-        for roles in assignments:
-            anchors = source[list(roles)]
-            if np.cross(anchors[1]-anchors[0], anchors[2]-anchors[0])*np.cross(
-                    measured[1]-measured[0], measured[2]-measured[0]) <= 0:
-                continue
-            angle, scale, residual = self.fit_rotation(anchors, measured)
-            radians = np.radians(angle)
-            rotation = np.array([[np.cos(radians),np.sin(radians)],[-np.sin(radians),np.cos(radians)]])
-            fitted = (source-anchors.mean(0)) @ rotation*scale+measured.mean(0)
-            error = residual/(spacing*max(scale,1e-9))
-            angle_error = abs((angle-expected+180)%360-180)
-            allowed, bounds = limits.review(source, fitted, scale)
-            missing, = set(range(4))-set(roles)
-            try:
-                point = self.unproject(fitted[[missing]])[0]
-            except ValueError:
-                continue
-            status = ('rotation_mismatch' if angle_error > tolerance else
-                bounds.get('status','center_shift_mismatch') if not allowed else
-                'layout_mismatch' if error > maximum_error else
-                'invalid_geometry' if not valid_slot_geometry(np.vstack((observed, point))) else
-                'outside_roi' if roi is not None and cv2.pointPolygonTest(roi,tuple(point),False)<0 else 'matched')
-            item = info | bounds | dict(status=status, slot_ids_in_observation_order=[i+1 for i in roles],
-                missing_slot_id=missing+1, center_xy=point.tolist(), clockwise_degrees=angle,
-                angle_error_degrees=angle_error, scale=scale, error_ratio=error)
-            alternatives.append((error, item))
-        alternatives.sort(key=lambda entry: entry[0])
-        info['candidates'] = [item for _,item in alternatives]
-        if not alternatives:
-            return None, dict(info,status='invalid_geometry')
-        # Apply the same admission gates and ambiguity check as the original
-        # three-point path. Ineligible rotations cannot compete with valid roles.
-        accepted = [item for _, item in alternatives if item['status'] == 'matched']
-        if not accepted:
-            return None, dict(info,status='no_compatible_corner',best_candidate=alternatives[0][1])
-        near = [item for item in accepted if item['error_ratio']-accepted[0]['error_ratio'] < .05]
-        best = near[0]
-        selection = 'lowest_measured_error'
-        if len(near)>1:
-            preferred = [item for item in near if item['status']=='matched'
-                         and item['slot_ids_in_observation_order']==preferred_slot_ids]
-            if len(preferred)!=1:
-                return None,dict(info,status='ambiguous_corner',candidate_count=len(near))
-            best,selection = preferred[0],'previous_verified_roles'
-        return np.asarray(best['center_xy']), info | best | dict(
-            status='matched', selection=selection, candidate_count=len(near))
-
-    def _parallelogram_load_point(self, reference, observed, roi, *, same_load_pose=True,
-                                 preferred_slot_ids=None):
+                           preferred_slot_ids=None):
         """Select a corner from measured support and the reference phase's rotation."""
         from industrial_inspection.tools.slot_group_tracker import infer_fourth_parallelogram_candidates
 
@@ -438,8 +355,10 @@ class SlotPerspectiveNumbering:
             roles = np.argsort(order)
             measured = source[roles[:2]]
             angle, scale, _ = self.fit_rotation(measured, current[:2])
-            error = abs((angle-expected+180) % 360-180)
-            if error > tolerance:
+            signed_error = (angle-expected+180) % 360-180
+            error = abs(signed_error)
+            rotation_allowed = (limits.allows_rotation(signed_error) if same_load_pose else error <= tolerance)
+            if not rotation_allowed:
                 rejected["angle"] += 1
                 continue
             if not limits.minimum_scale <= scale <= limits.maximum_scale:

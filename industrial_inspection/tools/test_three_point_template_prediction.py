@@ -28,8 +28,7 @@ class ThreePointTemplateTests(unittest.TestCase):
         for order in itertools.permutations(range(3)):
             with self.subTest(order=order):
                 point, info = self.matcher.missing_load_point(REFERENCE, OBSERVED[list(order)], ROI)
-                self.assertLess(np.linalg.norm(point-[577.62, 345.28]), 8.)
-                self.assertEqual(info['prediction_source'], 'template_projection')
+                np.testing.assert_allclose(point, [577.62, 345.28], atol=.01)
                 self.assertEqual(info['missing_slot_id'], 2)
                 self.assertEqual(info['slot_ids_in_observation_order'], np.array([3, 1, 4])[list(order)].tolist())
                 self.assertEqual(info['measured_support'], 3)
@@ -65,7 +64,7 @@ class ThreePointTemplateTests(unittest.TestCase):
         np.testing.assert_allclose(sequence._g1_load_layout, REFERENCE)
         loaded = sequence._new_tracker(2, phase='load')
         point, _ = loaded._infer_entry_s4(OBSERVED, ROI)
-        self.assertLess(np.linalg.norm(point-[577.62, 345.28]), 8.)
+        np.testing.assert_allclose(point, [577.62, 345.28], atol=.01)
 
     def test_unverified_g1_pose_is_not_cached(self):
         tracker = SlotGroupTracker(REFERENCE, phase='load', group_id=1)
@@ -75,7 +74,7 @@ class ThreePointTemplateTests(unittest.TestCase):
         sequence._record_g1_load_layout({'slot_numbering_status': 'final'}, 108.1)
         self.assertIsNone(sequence._g1_load_layout)
 
-    def test_degraded_g1_reference_retains_original_corner_fallback(self):
+    def test_g1_uses_unload_rotation_before_its_loading_template_exists(self):
         config = self.matcher.config
         reference = np.array(config['anchor']['unload_centers_xy'])
         loaded = np.array(config['anchor']['load_centers_xy_before_correction'])[[1, 3, 0, 2]]
@@ -86,7 +85,6 @@ class ThreePointTemplateTests(unittest.TestCase):
                 tracker = SlotGroupTracker(phase='load', group_id=1)
                 tracker._load_perspective_numbering = self.matcher
                 tracker._load_numbering_reference = reference
-                tracker.initialization['unload_reference'] = {'inferred_slot_ids': [4]}
                 point, groups = tracker._infer_entry_s4(observed[list(order)], ROI)
                 np.testing.assert_allclose(point, expected)
                 self.assertEqual(groups, [1])
@@ -103,9 +101,8 @@ class ThreePointTemplateTests(unittest.TestCase):
         self.assertEqual(groups, [])
         self.assertEqual(tracker.initialization['three_point_template_prediction']['reference'], 'same_group_unload')
 
-    def test_degraded_video7_reference_retains_original_corner_selection(self):
-        point, info = self.matcher.missing_load_point(VIDEO7_REFERENCE, VIDEO7_SUPPORT, ROI,
-                                                    reference_is_reliable=False)
+    def test_video7_shape_advantage_is_not_cancelled_by_angle_score(self):
+        point, info = self.matcher.missing_load_point(VIDEO7_REFERENCE, VIDEO7_SUPPORT, ROI)
         self.assertEqual(info['missing_slot_id'], 4)
         np.testing.assert_allclose(point, [603.16, 284.54])
 
@@ -113,13 +110,11 @@ class ThreePointTemplateTests(unittest.TestCase):
         tracker = SlotGroupTracker(phase='load', group_id=2)
         tracker._load_perspective_numbering = self.matcher
         tracker._g1_load_numbering_reference = VIDEO7_REFERENCE
-        tracker._g1_load_reference_inferred_slot_ids = (4,)
         tracker.last_time = 1.
         tracker._infer_entry_s4(VIDEO7_SUPPORT, ROI, support_track_ids=[490, 493, 516])
         current = VIDEO7_SUPPORT.copy()
         current[2, 0] = 555.
-        self.assertIsNone(self.matcher.missing_load_point(VIDEO7_REFERENCE, current, ROI,
-            reference_is_reliable=False)[0])
+        self.assertIsNone(self.matcher.missing_load_point(VIDEO7_REFERENCE, current, ROI)[0])
         tracker.last_time = 1.1
         point, _ = tracker._infer_entry_s4(current[[2, 0, 1]], ROI, support_track_ids=[516, 490, 493])
         np.testing.assert_allclose(point, [606.68, 284.54])
@@ -132,7 +127,6 @@ class ThreePointTemplateTests(unittest.TestCase):
         tracker = SlotGroupTracker(phase='load', group_id=2)
         tracker._load_perspective_numbering = self.matcher
         tracker._g1_load_numbering_reference = VIDEO7_REFERENCE
-        tracker._g1_load_reference_inferred_slot_ids = (4,)
         tracker.last_time = 1.
         tracker._infer_entry_s4(VIDEO7_SUPPORT, ROI, support_track_ids=[490, 493, 516])
         current = VIDEO7_SUPPORT.copy()
@@ -174,7 +168,7 @@ class ThreePointTemplateTests(unittest.TestCase):
         observed = np.array([[426.01, 262.56], [499.91, 252.59], [520.50, 329.85]])
         point, info = self.matcher.missing_load_point(reference, observed, ROI)
         self.assertEqual(info['missing_slot_id'], 4)
-        self.assertLess(np.linalg.norm(point-[594.40, 319.88]), 8.)
+        np.testing.assert_allclose(point, [594.40, 319.88], atol=.01)
 
 
 if __name__ == '__main__':

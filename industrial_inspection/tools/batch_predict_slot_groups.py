@@ -37,7 +37,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 DEFAULT_SOURCE_DIR = Path(r"I:\德州有研视频数据集\第二次数据\2026-09-24")
 # I:\德州有研视频数据集\第二次数据\2026-09-24
-DEFAULT_OUTPUT_DIR = Path(r"E:\youyan\test_dataset\9-24测试视频6")
+DEFAULT_OUTPUT_DIR = Path(r"E:\youyan\test_dataset\9-24测试视频7")
 # I:\youyan\test_dataset\9-24测试视频
 DEFAULT_WEIGHTS = Path(r"C:\Users\win10\xanylabeling_data\trainer\ultralytics\runs\detect\exp3.5\weights\best.pt")
 DEFAULT_ROI_FILE = PROJECT_ROOT / "industrial_inspection" / "configs" / "slot_roi.json"

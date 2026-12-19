@@ -13,12 +13,16 @@ class TemplateMatchLimits:
     minimum_scale: float = process_config.TEMPLATE_SAME_PHASE_MIN_SCALE
     maximum_scale: float = process_config.TEMPLATE_SAME_PHASE_MAX_SCALE
     maximum_error_ratio: float = process_config.TEMPLATE_SAME_PHASE_MAX_ERROR_RATIO
+    counterclockwise_angle_tolerance_degrees: float | None = None
 
     def __post_init__(self):
         values = [self.angle_tolerance_degrees, self.minimum_scale,
                   self.maximum_scale, self.maximum_error_ratio]
         shift = self.maximum_center_shift_ratio
+        counterclockwise = self.counterclockwise_angle_tolerance_degrees
         if (not np.isfinite(values).all() or not 0 < self.angle_tolerance_degrees < 45
+                or (counterclockwise is not None and
+                    (not np.isfinite(counterclockwise) or not 0 < counterclockwise < 45))
                 or not 0 < self.minimum_scale <= self.maximum_scale
                 or not 0 < self.maximum_error_ratio < 1
                 or (shift is not None and (not np.isfinite(shift) or shift < 0))):
@@ -28,7 +32,17 @@ class TemplateMatchLimits:
     def from_config(cls, config=None, *, cross_phase=False):
         phase = "cross_phase" if cross_phase else "same_phase"
         defaults = process_config.template_matching_config()["template_matching"][phase]
-        return cls(**(defaults | (config or {})))
+        overrides = dict(config or {})
+        if "angle_tolerance_degrees" in overrides and "counterclockwise_angle_tolerance_degrees" not in overrides:
+            # A legacy explicit angle override remains symmetric.
+            overrides["counterclockwise_angle_tolerance_degrees"] = None
+        return cls(**(defaults | overrides))
+
+    def allows_rotation(self, clockwise_degrees):
+        counterclockwise = self.counterclockwise_angle_tolerance_degrees
+        if counterclockwise is None:
+            counterclockwise = self.angle_tolerance_degrees
+        return -counterclockwise <= clockwise_degrees <= self.angle_tolerance_degrees
 
     def review(self, reference, fitted_layout, scale):
         """Measure layout-center motion, not the affine translation coefficient."""

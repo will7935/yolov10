@@ -199,11 +199,12 @@ class ProvisionalCandidateReplacementTests(unittest.TestCase):
 
     def test_stable_real_quartet_can_correct_missing_corner_without_old_prediction_events(self):
         parent, p, candidates = self.wrong_corner()
+        parent.geometry_initialization_seconds = .3
         peers = [p.slots[i] for i in (0,2,3)]
-        for now in (0.,.1,.2):
+        for now in (0.,.04,.08):
             matches, *_ = parent._reconcile_provisional_candidates(p,candidates,now,[])
             self.assertNotIn(1,matches)
-        matches, *_ = parent._reconcile_provisional_candidates(p,candidates,.31,[])
+        matches, *_ = parent._reconcile_provisional_candidates(p,candidates,.108,[])
         self.assertEqual(candidates[matches[1]]['track_id'],90)
         self.assertEqual(p.slots[1].confirmed,'unknown')
         self.assertFalse(p.slots[1].load_contact_pending)
@@ -211,6 +212,7 @@ class ProvisionalCandidateReplacementTests(unittest.TestCase):
         self.assertTrue(all(slot is p.slots[i] for slot,i in zip(peers,(0,2,3))))
         self.assertNotIn(90,parent._provisional_quarantined_track_ids)
         self.assertEqual(parent.initialization['predicted_slot_quartet_review']['status'],'accepted')
+        self.assertEqual(parent.initialization['predicted_slot_quartet_review']['required_seconds'],.1)
         self.assertEqual(parent.initialization['provisional_candidate_replacement']['reason'],'reviewed_real_quartet')
         self.assertIsNone(parent._pending_numbering_order)
 
@@ -233,10 +235,10 @@ class ProvisionalCandidateReplacementTests(unittest.TestCase):
 
     def test_real_quartet_review_restarts_after_candidate_changes(self):
         parent,p,candidates = self.wrong_corner()
-        for now in (0.,.1,.2):
+        for now in (0.,.05):
             parent._reconcile_provisional_candidates(p,candidates,now,[])
         candidates[1]['track_id']=91
-        matches,*_ = parent._reconcile_provisional_candidates(p,candidates,.31,[])
+        matches,*_ = parent._reconcile_provisional_candidates(p,candidates,.11,[])
         self.assertNotIn(1,matches)
         self.assertEqual(parent.initialization['predicted_slot_quartet_review']['stable_frames'],1)
 
@@ -265,10 +267,10 @@ class ProvisionalCandidateReplacementTests(unittest.TestCase):
     def test_joint_review_replaces_expired_real_member_and_bad_corner_together(self):
         parent,p,candidates = self.joint_hypotheses()
         original_peers=[p.slots[i] for i in (0,3)]
-        for now in (1.3,1.4,1.5):
+        for now in (1.3,1.35):
             parent._reconcile_provisional_candidates(p,candidates,now,[])
             self.assertEqual(p.byte_track_ids,[1,None,3,4])
-        matches,*_=parent._reconcile_provisional_candidates(p,candidates,1.61,[])
+        matches,*_=parent._reconcile_provisional_candidates(p,candidates,1.41,[])
         self.assertEqual(p.byte_track_ids,[1,90,91,4])
         self.assertEqual(set(matches),{0,1,2,3})
         self.assertEqual([e['slot_id'] for e in p.events],[4])

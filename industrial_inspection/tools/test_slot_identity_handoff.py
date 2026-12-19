@@ -64,6 +64,25 @@ class SlotVisitTests(unittest.TestCase):
         self.assertIsNone(s.handoff.identity)
         self.assertFalse(s.closed_groups)
 
+    def test_occluded_entry_id_updates_position_without_confirming_state_or_support(self):
+        tracker=SlotGroupTracker(group_id=1,phase='load',confirm_seconds=0,
+            minimum_frames=2,initialization_frames=2,initialization_seconds=.1)
+        tracker.start_incremental_entry(40)
+        for at in (0.,.1,.2):
+            tracker.update(observations(state='empty')[:1],at)
+        count=tracker._entry_support_count[0]
+        self.assertEqual(tracker.slots[0].confirmed,'empty')
+        for at, shift in ((.3,20),(.4,40),(.5,60)):
+            points=POINTS+[shift,0]
+            hand=dict(class_name='hand',confidence=.95,xyxy=[80+shift,80,120+shift,120])
+            tracker.update([observations(points,state='filled')[0],hand],at)
+            np.testing.assert_allclose(tracker._entry_points[0],points[0])
+        self.assertEqual(tracker._entry_support_count[0],count)
+        self.assertAlmostEqual(tracker._entry_seen_at[0],.2)
+        self.assertEqual(tracker.slots[0].confirmed,'empty')
+        self.assertEqual(tracker.slots[0].state,'unknown')
+        self.assertFalse(tracker._entry_events)
+
     def test_formal_id_change_preserves_slot_and_baseline(self):
         s=self.make();raw=observations()
         s.update(raw,0.);s.update(raw,.1)
@@ -74,6 +93,28 @@ class SlotVisitTests(unittest.TestCase):
         self.assertEqual(s.tracker.byte_track_ids[0],20)
         self.assertEqual(s.track_store.logical_id(20),10)
         self.assertFalse(s.tracker.events)
+
+    def test_completed_unload_does_not_replace_a_missing_slot_with_another_id(self):
+        s=self.make();s.update(observations(),0.);s.update(observations(),.1)
+        tracker=s.tracker
+        tracker.events=[dict(slot_id=i,action='unload',expected_action=True,to='empty')
+                        for i in (1,2,3,4)]
+        raw=observations(ids=(20,11,12,13))
+        matches=tracker._associate(raw,40)
+        self.assertNotIn(0,matches)
+        tracker._remember_track_ids(matches,raw,tracker.byte_track_ids)
+        self.assertEqual(tracker.byte_track_ids,[10,11,12,13])
+        self.assertEqual(tracker._associate(observations(),40),{0:0,1:1,2:2,3:3})
+
+    def test_superseded_id_does_not_publish_a_second_formal_slot(self):
+        s=self.make();s.update(observations(),0.);s.update(observations(),.1)
+        replacement=observations(ids=(20,11,12,13))
+        s.update(replacement,.2)
+        raw=[*replacement,observations()[0]]
+        records={r['byte_track_id']:r for r in s._track_metadata(raw,s.tracker.snapshot())}
+        self.assertEqual(records[20]['formal_slot_id'],1)
+        self.assertIsNone(records[10]['formal_slot_id'])
+        self.assertEqual(s.track_store.tracks[10]['slot_id'],1)
 
     def test_formal_far_same_id_is_rejected_when_two_peers_are_stationary(self):
         s=self.make();s.update(observations(),0.);s.update(observations(),.1)

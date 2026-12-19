@@ -42,7 +42,7 @@ class TemplateLimitsTests(unittest.TestCase):
     def test_inferred_point_cannot_fake_center_of_measured_fit(self):
         current = REFERENCE+[0, -60]
         current[3] += [0, 240]  # Artificially restore the four-point arithmetic center.
-        order, info = self.matcher().match(REFERENCE, current,
+        order, info = self.matcher(maximum_center_shift_ratio=.5).match(REFERENCE, current,
             inferred_indices={3}, same_load_pose=True)
         self.assertIsNone(order)
         self.assertEqual(info['status'], 'center_shift_mismatch')
@@ -58,6 +58,20 @@ class TemplateLimitsTests(unittest.TestCase):
         _, info = self.matcher(maximum_scale=1.1).match(REFERENCE, current, same_load_pose=True)
         self.assertEqual(info['status'], 'scale_mismatch')
 
+    def test_same_phase_angle_limits_are_directional(self):
+        matcher = self.matcher()
+        self.assertEqual(matcher.same_phase_limits.angle_tolerance_degrees, 25.)
+        self.assertEqual(matcher.same_phase_limits.counterclockwise_angle_tolerance_degrees, 35.)
+        self.assertEqual(matcher.same_phase_limits.maximum_center_shift_ratio, 1.)
+        for angle, accepted in ((-34., True), (24., True), (-36., False), (26., False)):
+            with self.subTest(angle=angle):
+                radians = np.radians(angle)
+                rotation = np.array([[np.cos(radians), np.sin(radians)],
+                                     [-np.sin(radians), np.cos(radians)]])
+                current = (REFERENCE-REFERENCE.mean(0)) @ rotation+REFERENCE.mean(0)
+                order, info = matcher.match(REFERENCE, current, same_load_pose=True)
+                self.assertEqual(order is not None, accepted, info)
+
     def test_cross_phase_translation_is_separate(self):
         matcher = self.matcher(maximum_center_shift_ratio=0.)
         angle = np.radians(-30.)
@@ -68,14 +82,17 @@ class TemplateLimitsTests(unittest.TestCase):
     def test_triplet_cannot_restore_far_excluded_box_by_sliding_whole_template(self):
         current = REFERENCE+[0, -60]
         support, excluded = [box(0, 101, current), box(1, 102, current)], [box(2, 103, current)]
-        self.assertIsNone(match_excluded_triplet(support, excluded, REFERENCE, numbering, ROI)[0])
+        self.assertIsNone(match_excluded_triplet(support, excluded, REFERENCE, numbering, ROI,
+            limits=TemplateMatchLimits(maximum_center_shift_ratio=.5))[0])
         match, _ = match_excluded_triplet(support, excluded, REFERENCE, numbering, ROI,
             limits=TemplateMatchLimits(maximum_center_shift_ratio=None))
         self.assertIsNotNone(match)
 
     def test_invalid_settings_fail_at_startup(self):
         for values in ({'minimum_scale': 0}, {'maximum_center_shift_ratio': -1},
-                       {'angle_tolerance_degrees': float('nan')}, {'maximum_error_ratio': 2}):
+                       {'angle_tolerance_degrees': float('nan')},
+                       {'counterclockwise_angle_tolerance_degrees': 45.},
+                       {'maximum_error_ratio': 2}):
             with self.subTest(values=values), self.assertRaises(ValueError):
                 self.matcher(**values)
 

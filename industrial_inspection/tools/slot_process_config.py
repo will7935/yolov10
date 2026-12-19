@@ -83,8 +83,9 @@ S4_USE_PREVIOUS_GROUP_LAYOUTS = True  # 下料逐点换组时，优先采用一�
 LOAD_NUMBERING_CALIBRATION_FILE = ROOT / "industrial_inspection" / "configs" / "slot_numbering_perspective.json"
 
 # 模板匹配阈值；JSON仅保存相机标定和上下料预期转角。改动后重新启动预测。
-TEMPLATE_SAME_PHASE_MAX_CENTER_SHIFT_RATIO = .5 # 整组中心偏移/参考模板最小槽距；None关闭
-TEMPLATE_SAME_PHASE_ANGLE_TOLERANCE_DEGREES = 25.0 # 相同工序期望0°，允许±此角度
+TEMPLATE_SAME_PHASE_MAX_CENTER_SHIFT_RATIO = 1.0 # 整组中心偏移/参考模板最小槽距；None关闭
+TEMPLATE_SAME_PHASE_ANGLE_TOLERANCE_DEGREES = 25.0 # 相同工序顺时针角度上限
+TEMPLATE_SAME_PHASE_COUNTERCLOCKWISE_ANGLE_TOLERANCE_DEGREES = 35.0 # 相同工序逆时针角度上限
 TEMPLATE_SAME_PHASE_MIN_SCALE = .5
 TEMPLATE_SAME_PHASE_MAX_SCALE = 2.0
 TEMPLATE_SAME_PHASE_MAX_ERROR_RATIO = .45 # 普通模板匹配：真实点RMS残差/拟合槽距
@@ -105,6 +106,7 @@ REQUIRE_FIRST_UNLOAD_EVENT_FOR_G1 = True
 MATCH_DISTANCE_RATIO = .46    # 匹配门限=最近两槽间距×此比例；放宽以容纳空/满框中心偏移，必须小于0.5
 PREDICTED_SLOT_BIND_MAX_DISTANCE_PX = 40.0 # 未编号预测槽首次接真实框：距最新预测点的固定原图像素阈值；超时不放宽
 PREDICTED_SLOT_QUARTET_REVIEW_ENABLED = True # 远框不能直接接续；稳定四实框可复核并重建未编号布局
+PREDICTED_SLOT_QUARTET_REVIEW_SECONDS = .1 # 四实框纠正未编号预测缺角所需的独立复核时间
 CONFIRM_SECONDS = 0.0          # 槽位空/满状态不再设置时间门槛，只按MIN_CONFIRM_FRAMES确认
 MIN_CONFIRM_FRAMES = 4
 UNLOAD_INITIAL_FILLED_CONFIRM_FRAMES = 3  # 仅下料首次unknown→filled基线；通用状态及入组支持门槛仍用上项
@@ -200,7 +202,11 @@ def template_matching_config(namespace=None):
         "angle_tolerance_degrees": value("TEMPLATE_CROSS_PHASE_ANGLE_TOLERANCE_DEGREES"),
         "maximum_error_ratio": value("TEMPLATE_CROSS_PHASE_MAX_ERROR_RATIO"),
         "template_matching": {
-            "same_phase": limits("TEMPLATE_SAME_PHASE_"),
+            "same_phase": {
+                **limits("TEMPLATE_SAME_PHASE_"),
+                "counterclockwise_angle_tolerance_degrees":
+                    value("TEMPLATE_SAME_PHASE_COUNTERCLOCKWISE_ANGLE_TOLERANCE_DEGREES"),
+            },
             "cross_phase": limits("TEMPLATE_CROSS_PHASE_"),
             "triplet_maximum_error_ratio": value("TEMPLATE_TRIPLET_MAX_ERROR_RATIO"),
         },

@@ -1132,7 +1132,7 @@ class RoiGroupSequence:
         tracker = self.tracker
         if (not self.track_store.reidentification_enabled or self.state != 'active'
                 or tracker.points is None or tracker.reference_points is None
-                or tracker.freeze_completed_load_bindings()):
+                or tracker.freeze_completed_bindings()):
             self._reused_id_candidates.clear()
             return
         identity = (tracker.phase, tracker.group_id)
@@ -1273,10 +1273,20 @@ class RoiGroupSequence:
                     formal_slot_id=None, slot_id=None, phase=None))
         mapped = {s.get('byte_track_id'): s for s in result.get('slots', [])
                   if s.get('byte_track_id') is not None}
+        authoritative = {(group['phase'], group['group_id'], slot['formal_slot_id']): slot['byte_track_id']
+                         for group in self.closed_groups
+                         for slot in group['snapshot'].get('slots', [])
+                         if slot.get('formal_slot_id') is not None}
+        authoritative.update({(result['phase'], result['group_id'], slot['formal_slot_id']): slot['byte_track_id']
+                              for slot in result.get('slots', []) if slot.get('formal_slot_id') is not None})
         for record in records:
             track_id = record['byte_track_id']
             slot = mapped.get(track_id)
             reason = self._track_rejections.get(track_id) or self.track_store.rejected.get(track_id)
+            identity = (record.get('phase'), record.get('group_id'), record.get('formal_slot_id'))
+            if slot is None and identity in authoritative and authoritative[identity] != track_id:
+                record['formal_slot_id'] = record['slot_id'] = None
+                reason = reason or 'superseded_slot_track'
             if reason is None and slot is None:
                 reason = 'waiting_group_geometry' if self.tracker.points is None else 'association_ambiguous_or_too_far'
             record['mapping_reason'] = reason or ('mapped' if slot.get('formal_slot_id') else 'waiting_slot_numbering')
@@ -2097,7 +2107,8 @@ class RoiGroupSequence:
         if not self._observations_enabled or tracker.identity_lost:
             return waiting('inactive')
         completed_load = tracker.freeze_completed_load_bindings()
-        if not self.reuse_excluded_slot_templates and not completed_load:
+        completed = tracker.freeze_completed_bindings()
+        if not self.reuse_excluded_slot_templates and not completed:
             return waiting('inactive')
         identity = (tracker.phase, tracker.group_id)
         # After loading is complete, ordinary IDs can also jump to another
@@ -2111,7 +2122,7 @@ class RoiGroupSequence:
             if obj.get('track_id') in rejected:
                 self._reject_track(obj, 'group_geometry_mismatch')
         admitted = [obj for obj in admitted if obj.get('track_id') not in rejected]
-        if completed_load:
+        if completed:
             return waiting('completed_bindings_frozen')
         if tracker.phase == 'load':
             reference = (self._g1_load_layout if tracker.group_id == 1

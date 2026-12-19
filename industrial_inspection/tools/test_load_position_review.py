@@ -126,13 +126,12 @@ class LoadPositionTests(unittest.TestCase):
         self.step(t, objects(POINTS+[45., 0.]), .2)
         self.assertIsNone(t._load_position_review)
 
-    def test_a_formal_predicted_layout_without_reference_waits_for_reliable_quartet(self):
+    def test_a_formal_predicted_layout_keeps_its_existing_recovery_path(self):
         t = self.tracker()
         t._load_position_review = None
         t.initialization['inferred_slot_ids'] = [4]
         self.step(t, objects(), .2)
-        self.assertEqual(t._load_position_review.diagnostic['status'], 'waiting_for_real_quartet')
-        self.assertEqual(t.byte_track_ids, [10, 11, 12, 13])
+        self.assertIsNone(t._load_position_review)
 
     def test_video28_oblique_camera_layout_recovers_three_crossed_roles(self):
         reference = np.array([[427.8559, 280.0454], [537.3083, 315.2550],
